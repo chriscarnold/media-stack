@@ -1,0 +1,30 @@
+#!/bin/bash
+# Add any .torrent files in ~/torrents-incoming to the running Deluge,
+# then move them to ~/torrents-incoming/added to avoid re-adding.
+
+INCOMING="$HOME/torrents-incoming"
+ADDED="$INCOMING/added"
+mkdir -p "$ADDED"
+
+shopt -s nullglob nocaseglob
+files=("$INCOMING"/*.torrent)
+shopt -u nocaseglob
+
+if [ ${#files[@]} -eq 0 ]; then
+    echo "No .torrent files in $INCOMING"
+    exit 0
+fi
+
+added=0
+for f in "${files[@]}"; do
+    if xdg-open "$f" >/dev/null 2>&1; then
+        mv "$f" "$ADDED/"
+        echo "Added to Deluge: $(basename "$f")"
+        added=$((added+1))
+    else
+        echo "FAILED: $f"
+    fi
+    sleep 1
+done
+
+echo "Done: $added torrent(s) sent to Deluge."

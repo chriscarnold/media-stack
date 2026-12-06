@@ -1,0 +1,5 @@
+# secrets never belong here
+rclone.conf
+*.pid
+*.log
+.env

@@ -1,0 +1,21 @@
+[Unit]
+Description=rclone mount: gdrive:media at /home/chris/mnt/gdrive-media (media library for Sonarr)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/rclone mount gdrive:media /home/chris/mnt/gdrive-media \
+  --allow-other \
+  --vfs-cache-mode writes \
+  --vfs-cache-max-size 20G \
+  --vfs-cache-max-age 24h \
+  --dir-cache-time 1h \
+  --poll-interval 30s \
+  --cache-dir /home/chris/.cache/rclone-vfs
+ExecStop=/bin/fusermount -uz /home/chris/mnt/gdrive-media
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

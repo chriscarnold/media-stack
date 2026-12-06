@@ -1,0 +1,74 @@
+name: media-stack
+
+services:
+  deluge:
+    image: lscr.io/linuxserver/deluge:latest
+    container_name: deluge
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/London
+    volumes:
+      - /home/chris/docker/deluge/config:/config
+      - /home/chris/Downloads:/home/chris/Downloads
+      - /home/chris/torrents-incoming:/home/chris/torrents-incoming
+    ports:
+      - "8112:8112"   # web UI
+      - "58846:58846" # daemon (Sonarr/Radarr + thin clients)
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/London
+    volumes:
+      - /home/chris/docker/prowlarr/config:/config
+    ports:
+      - "9696:9696"
+    restart: unless-stopped
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/London
+    volumes:
+      - /home/chris/docker/sonarr/config:/config
+      - /home/chris/Downloads:/home/chris/Downloads
+      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media
+    ports:
+      - "8989:8989"
+    restart: unless-stopped
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/London
+    volumes:
+      - /home/chris/docker/radarr/config:/config
+      - /home/chris/Downloads:/home/chris/Downloads
+      - /home/chris/dropbox:/home/chris/dropbox
+      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media
+    ports:
+      - "7878:7878"
+    restart: unless-stopped
+
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    init: true
+    environment:
+      - TZ=Europe/London
+    volumes:
+      - /home/chris/docker/seerr/config:/app/config
+    ports:
+      - "5055:5055"
+    restart: unless-stopped

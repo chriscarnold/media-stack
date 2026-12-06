@@ -1,0 +1,74 @@
+# media-stack
+
+Self-hosted media automation stack for a 24/7 Ubuntu laptop. Tracks followed TV
+shows and movies automatically, downloads via torrent, and stores the finished
+library directly in Google Drive — where a Jellyfin instance (on a second
+machine) serves it.
+
+```
+Sonarr (TV) / Radarr (movies)
+   │  searches via Prowlarr (Knaben, ThePirateBay)
+   ▼
+Deluge (torrent engine, Docker) ── downloads to ~/Downloads/unfinished
+   │
+   ▼
+Sonarr/Radarr import: rename + move into rclone mount of gdrive:media
+   ▼
+Google Drive (library: gdrive:media/{tv,movies})
+   ▼
+Jellyfin (other machine, its own rclone mount) → playback
+```
+
+Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale.
+
+## Services
+
+| Service  | Image | Port | Purpose |
+|----------|-------|------|---------|
+| deluge   | lscr.io/linuxserver/deluge | 8112 (web), 58846 (daemon) | Torrent engine; *arr apps talk to the web API on 8112 |
+| prowlarr | lscr.io/linuxserver/prowlarr | 9696 | Indexer manager, syncs indexers into Sonarr/Radarr |
+| sonarr   | lscr.io/linuxserver/sonarr | 8989 | TV automation; library root = cloud mount `tv/` |
+| radarr   | lscr.io/linuxserver/radarr | 7878 | Movie automation; library root = cloud mount `movies/` |
+| seerr    | ghcr.io/seerr-team/seerr | 5055 | Request/discovery UI for Jellyfin (successor of Jellyseerr/Overseerr) |
+
+## Repo contents
+
+| Path | What it is |
+|------|-----------|
+| `compose/compose.yaml` | The full Docker Compose stack (all five services) |
+| `systemd/rclone-media.service` | User service mounting `gdrive:media` at `~/mnt/gdrive-media` with FUSE (`--allow-other`), VFS write cache — Sonarr/Radarr library root |
+| `systemd/todrive.service` + `.timer` | Pre-existing pipeline: every 5 min `rclone move ~/dropbox/*` → `gdrive:media/*` (manual/other content) |
+| `deluge/autoadd.conf` | Deluge AutoAdd plugin config: watches `~/torrents-incoming` for `.torrent`/`.magnet` files |
+| `scripts/addtorrents` | Legacy helper to push `.torrent` files into the watch folder (pre-AutoAdd era; kept for reference) |
+
+## Key paths on the host
+
+- `~/docker/{deluge,prowlarr,sonarr,radarr,seerr}/config` — container configs (back these up; they hold the API keys and app state)
+- `~/torrents-incoming` — universal manual entry point: drop `.torrent` or `.magnet` files here
+- `~/Downloads/unfinished` — Deluge download location
+- `~/mnt/gdrive-media` — rclone mount = the cloud library
+- `~/dropbox/*` — staging folders shipped to the cloud by todrive.timer
+
+## Everyday use
+
+- **Follow a show**: add it in Sonarr (or request it in Seerr). New episodes appear in Jellyfin automatically.
+- **One-off download**: `scp *.torrent laptop:torrents-incoming/` — AutoAdd picks it up within 5s. Magnet URIs go in a `.magnet` text file.
+- **Pause everything**: Deluge web UI (`:8112`) → select all → Pause.
+
+## Restore / rebuild on a new machine
+
+1. Install Docker (native engine) + compose plugin; add user to `docker` group.
+2. Install rclone; restore `~/.config/rclone/rclone.conf` (holds tokens — never commit).
+3. Restore `~/docker/*/config` dirs and drop this repo's `compose/compose.yaml` in place; `docker compose up -d`.
+4. Install the systemd user units: copy `systemd/*` to `~/.config/systemd/user/`, `systemctl --user daemon-reload && systemctl --user enable --now rclone-media.service todrive.timer`.
+5. Ensure `/etc/fuse.conf` contains `user_allow_other` (needed for the rclone FUSE bind-mounts into containers).
+
+## Notes & gotchas
+
+- **VPN required**: indexers (EZTV geo-blocked in UK) and torrent traffic go through AdGuard VPN CLI in TUN mode. The VPN does not auto-connect on boot (started from desktop) — convert to a system service before relying on unattended operation.
+- `*arr` apps connect to Deluge via its **web API (8112)**, not the daemon RPC port.
+- Deluge queue limits intentionally kept at 5 active downloads/seedings — top-priority a torrent instead of raising limits.
+- Seerr replaced Jellyseerr (teams merged, 2026); any older request-app references should use docs.seerr.dev.
+- Secrets live only in `~/docker/*/config` and `~/.config/rclone/rclone.conf` — this repo is safe to keep anywhere.
+
+Full design history and operational runbook: Confluence → "Torrent Automation Stack (Laptop) — Design & Build Plan" (Runbooks and Infra space).

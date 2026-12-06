@@ -1,0 +1,12 @@
+[Unit]
+Description=Move ~/dropbox into Google Drive (media)
+
+[Service]
+Type=oneshot
+Environment=RCLONE_MIN_AGE=2m RCLONE_DELETE_EMPTY_SRC_DIRS=true RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true RCLONE_VERBOSE=1
+# leading "-" = if one folder fails, the others still run
+ExecStart=-/usr/bin/rclone move %h/dropbox/books  gdrive:media/books
+ExecStart=-/usr/bin/rclone move %h/dropbox/movies gdrive:media/movies
+ExecStart=-/usr/bin/rclone move %h/dropbox/music  gdrive:media/music
+ExecStart=-/usr/bin/rclone move %h/dropbox/tv     gdrive:media/tv
+ExecStart=-/usr/bin/rclone move %h/dropbox/audiobooks gdrive:media/audiobooks
