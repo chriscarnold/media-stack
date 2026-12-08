@@ -55,6 +55,35 @@ Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale
 - **One-off download**: `scp *.torrent laptop:torrents-incoming/` — AutoAdd picks it up within 5s. Magnet URIs go in a `.magnet` text file.
 - **Pause everything**: Deluge web UI (`:8112`) → select all → Pause.
 
+## Adding content manually
+
+Three routes, depending on what you have:
+
+- **One-off torrents / magnets** — drop them in `~/torrents-incoming`. AutoAdd picks
+  them up within ~5 seconds (`.torrent` files as-is; magnet URIs in a text file named
+  `something.magnet`). The download lands in Deluge like any other.
+- **Loose video files already on disk** — put them in `~/Downloads/unsorted` and let the
+  **triage router** handle them (see below): it classifies TV vs movie with guessit and
+  hands the file to Sonarr's or Radarr's manual-import API, which matches the show,
+  renames it properly and moves it into the cloud library. If classification fails, the
+  file is moved to `~/Downloads/unsorted/_review` — handle those by hand in the Sonarr UI
+  (Wanted → Manual Import) or ask in chat.
+- **A specific season of a show** — request just that season in Seerr (per-season
+  requests only monitor the requested season; old seasons are never auto-grabbed).
+
+### Triage router (`scripts/triage-router`)
+
+Runs every 5 minutes via `triage-router.timer` (systemd **user** units, like `todrive`).
+Watches `~/Downloads/unsorted`:
+
+- video files → guessit classifies episode vs movie → Sonarr / Radarr manual-import API
+  → renamed + moved into `~/mnt/gdrive-media/{tv,movies}`
+- non-video files stay put (the `todrive` pipeline handles books/music/audiobooks)
+- anything unmatched → `~/Downloads/unsorted/_review` + a log line
+
+Safety: it never deletes anything, and it never imports a file the *arr app rejects.
+
+
 ## Restore / rebuild on a new machine
 
 1. Install Docker (native engine) + compose plugin; add user to `docker` group.

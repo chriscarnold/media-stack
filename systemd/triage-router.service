@@ -1,0 +1,11 @@
+[Unit]
+Description=Triage router: route video files from ~/Downloads/unsorted to Sonarr/Radarr
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/chris/src/media-stack/scripts/triage-router
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Triage router: watch ~/Downloads/unsorted and route video files to the
+right *arr app for import into the cloud library.
+
+- TV episodes -> Sonarr manual-import API (rename + move into gdrive:media/tv)
+- Movies      -> Radarr manual-import API (rename + move into gdrive:media/movies)
+- Unmatched   -> ~/Downloads/unsorted/_review (never deleted, just parked)
+
+Safety rules:
+  - NEVER deletes anything. Rejected/unmatched files are moved to _review.
+  - Skips files newer than 2 minutes (still being written).
+  - Skips episodes that already have a file in the library (duplicates are
+    logged and left in place, not force-imported).
+  - API keys are read from the *arr config.xml files at runtime - never stored.
+
+Runs under the system python3; uses guessit if importable, otherwise falls
+back to a scene-name regex (SxxExx patterns) which handles the common case.
+Install guessit for best classification: apt install python3-pip && pip install
+--user --break-system-packages guessit  (or pipx/venv once python3-venv is
+installed).
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.parse
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+HOME = Path.home()
+WATCH_DIR = Path(os.environ.get("TRIAGE_WATCH_DIR", str(HOME / "Downloads" / "unsorted")))
+REVIEW_DIR = Path(os.environ.get("TRIAGE_REVIEW_DIR", str(WATCH_DIR / "_review")))
+LOG_FILE = HOME / ".local" / "state" / "triage-router.log"
+MIN_AGE_SECONDS = 120
+
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mpg", ".mpeg", ".mov"}
+EPISODE_RE = re.compile(r"[sS](\d{1,2})\s?[\._\s-]?[eE](\d{1,3})", re.IGNORECASE)
+EPISODE_RE2 = re.compile(r"(\d{1,2})x(\d{2,3})\b")  # 3x05 style
+
+SONARR_URL = "http://localhost:8989/api/v3"
+RADARR_URL = "http://localhost:7878/api/v3"
+
+
+def api_key(config_path: Path) -> str:
+    text = config_path.read_text()
+    return re.search(r"<ApiKey>([^<]+)</ApiKey>", text).group(1)
+
+
+def load_keys():
+    return (
+        api_key(HOME / "docker" / "sonarr" / "config" / "config.xml"),
+        api_key(HOME / "docker" / "radarr" / "config" / "config.xml"),
+    )
+
+
+def log(msg: str):
+    REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line)
+    with open(LOG_FILE, "a") as f:
+        f.write(line + "\n")
+
+
+def http(method: str, url: str, key: str, payload=None):
+    req = urllib.request.Request(url, method=method,
+        headers={"X-Api-Key": key, "Content-Type": "application/json"},
+        data=json.dumps(payload).encode() if payload is not None else None)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = r.read()
+            return r.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except Exception:
+        return 0, {}
+
+
+def classify(path: Path) -> str:
+    """Return 'episode', 'movie', or 'unknown'."""
+    name = path.stem
+    try:
+        from guessit import guessit
+        g = guessit(name, {"type": "video"})
+        if g.get("type") == "episode":
+            return "episode"
+        if g.get("type") == "movie":
+            return "movie"
+    except ImportError:
+        pass
+    if EPISODE_RE.search(name) or EPISODE_RE2.search(name):
+        return "episode"
+    # heuristics for movies: a year in the name and no episode pattern
+    if re.search(r"\(?(19|20)\d{2}\)?", name):
+        return "movie"
+    return "unknown"
+
+
+def sonarr_import(item: dict, son_key: str) -> str:
+    """Try importing a manualimport item via Sonarr. Returns status string."""
+    episodes = item.get("episodes") or []
+    series = item.get("series")
+    if not series or not episodes:
+        return "unmatched"
+
+    # skip if any target episode already has a file (duplicate)
+    for ep in episodes:
+        st, epinfo = http("GET", f"{SONARR_URL}/episode/{ep['id']}", son_key)
+        if st == 200 and epinfo.get("hasFile"):
+            return f"duplicate (S{ep.get('seasonNumber')}E{ep.get('episodeNumber')} already in library)"
+
+    payload = {
+        "name": "ManualImport",
+        "files": [{
+            "path": item["path"],
+            "folderName": item.get("folderName"),
+            "seriesId": series["id"],
+            "episodeIds": [e["id"] for e in episodes],
+            "quality": item.get("quality"),
+            "languages": item.get("languages"),
+            "releaseType": item.get("releaseType") or 0,
+        }],
+        "importMode": "move",
+    }
+    st, _ = http("POST", f"{SONARR_URL}/command", son_key, payload)
+    return "importing" if st in (200, 201, 202) else f"sonarr-rejected-{st}"
+
+
+def radarr_import(item: dict, rad_key: str) -> str:
+    movie = item.get("movie")
+    if not movie:
+        return "unmatched"
+    payload = {
+        "name": "ManualImport",
+        "files": [{
+            "path": item["path"],
+            "folderName": item.get("folderName"),
+            "movieId": movie["id"],
+            "quality": item.get("quality"),
+            "languages": item.get("languages"),
+            "releaseType": item.get("releaseType") or 0,
+        }],
+        "importMode": "move",
+    }
+    st, _ = http("POST", f"{RADARR_URL}/command", rad_key, payload)
+    return "importing" if st in (200, 201, 202) else f"radarr-rejected-{st}"
+
+
+def manualimport_items(base_url: str, key: str, folder: str) -> dict:
+    """List manualimport items for a folder, keyed by lowercase path."""
+    st, items = http("GET", f"{base_url}/manualimport?folder={urllib.parse.quote(folder)}&recursive=true", key)
+    if st != 200 or not isinstance(items, list):
+        return {}
+    return {it["path"].lower(): it for it in items if isinstance(it, dict)}
+
+
+def main():
+    if not WATCH_DIR.is_dir():
+        log(f"watch dir missing: {WATCH_DIR}")
+        return
+    son_key, rad_key = load_keys()
+    now = time.time()
+    candidates = []
+    for path in sorted(WATCH_DIR.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(WATCH_DIR)
+        if rel.parts[0] == "_review":
+            continue
+        if path.suffix.lower() not in VIDEO_EXTS:
+            continue  # non-video: leave for the todrive pipeline
+        if now - path.stat().st_mtime < MIN_AGE_SECONDS:
+            continue  # still being written
+        candidates.append(path)
+
+    if not candidates:
+        return
+
+    # fetch manualimport listings once per source folder
+    son_items = {}
+    rad_items = {}
+    for path in candidates:
+        folder = str(path.parent)
+        kind = classify(path)
+        if kind == "episode" and folder not in son_items:
+            son_items[folder] = manualimport_items(SONARR_URL, son_key, folder)
+        if kind in ("movie", "unknown") and folder not in rad_items:
+            rad_items[folder] = manualimport_items(RADARR_URL, rad_key, folder)
+
+    for path in candidates:
+        kind = classify(path)
+        folder = str(path.parent)
+        try:
+            if kind == "episode":
+                item = son_items.get(folder, {}).get(str(path).lower())
+                status = sonarr_import(item, son_key) if item else "unmatched"
+            elif kind == "movie":
+                item = rad_items.get(folder, {}).get(str(path).lower())
+                status = radarr_import(item, rad_key) if item else "unmatched"
+            else:
+                status = "unmatched"
+
+            if status == "importing":
+                app = "Sonarr" if kind == "episode" else "Radarr"
+                log(f"OK       {path.name[:60]} -> {app} import queued")
+            elif status.startswith("duplicate"):
+                log(f"SKIP     {path.name[:60]} -> {status} (left in place)")
+            else:
+                log(f"REVIEW   {path.name[:60]} -> {status}")
+                REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(path), str(REVIEW_DIR / path.name))
+        except Exception as e:
+            log(f"ERROR    {path.name[:60]} -> {e}; moved to _review")
+            REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(REVIEW_DIR / path.name))
+
+
+if __name__ == "__main__":
+    main()

@@ -14,6 +14,11 @@ ExecStart=/usr/bin/rclone mount gdrive:media /home/chris/mnt/gdrive-media \
   --poll-interval 30s \
   --cache-dir /home/chris/.cache/rclone-vfs
 ExecStop=/bin/fusermount -uz /home/chris/mnt/gdrive-media
+# Docker bind-mounts snapshot the mountpoint at container start: if the
+# containers started before this FUSE mount existed (boot ordering: docker
+# starts before user login), they see an empty dir. Restart the two containers
+# that bind-mount the library whenever the mount comes up.
+ExecStartPost=/usr/bin/docker restart sonarr radarr || true
 Restart=on-failure
 RestartSec=10
 
