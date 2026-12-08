@@ -1,0 +1,19 @@
+[Unit]
+Description=AdGuard VPN CLI tunnel (barcelona) - media-stack dependency
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# System-level unit (unlike the user units in this repo, this one installs to
+# /etc/systemd/system and runs as root - the TUN device requires it).
+# HOME is set so the CLI reuses the existing credential token at
+# ~/.local/share/adguardvpn-cli (originally created by the interactive login
+# via the desktop vpn-button); no interactive login needed.
+Type=simple
+Environment=HOME=/home/chris
+ExecStart=/opt/adguardvpn_cli/adguardvpn-cli connect --no-fork -l barcelona --log-to-file
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

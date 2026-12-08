@@ -65,7 +65,7 @@ Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale
 
 ## Notes & gotchas
 
-- **VPN required**: indexers (EZTV geo-blocked in UK) and torrent traffic go through AdGuard VPN CLI in TUN mode. The VPN does not auto-connect on boot (started from desktop) — convert to a system service before relying on unattended operation.
+- **VPN required**: indexers (EZTV geo-blocked in UK) and torrent traffic go through AdGuard VPN CLI in TUN mode. Auto-connects at boot via the **system-level** `adguardvpn.service` (see `systemd/adguardvpn.service` — installs to `/etc/systemd/system`, runs as root with `HOME=/home/chris` so it reuses the existing credential token). The desktop vpn-button remains for manual status/location changes; the system service owns the tunnel.
 - `*arr` apps connect to Deluge via its **web API (8112)**, not the daemon RPC port.
 - Deluge queue limits intentionally kept at 5 active downloads/seedings — top-priority a torrent instead of raising limits.
 - Seerr replaced Jellyseerr (teams merged, 2026); any older request-app references should use docs.seerr.dev.
