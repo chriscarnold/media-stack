@@ -11,7 +11,7 @@ Wants=network-online.target
 # via the desktop vpn-button); no interactive login needed.
 Type=simple
 Environment=HOME=/home/chris
-ExecStart=/opt/adguardvpn_cli/adguardvpn-cli connect --no-fork -l barcelona --log-to-file
+ExecStart=/opt/adguardvpn_cli/adguardvpn-cli connect --no-fork -l barcelona --log-to-file --pid-file /home/chris/.local/share/adguardvpn-cli/vpn.pid
 Restart=on-failure
 RestartSec=10
 
