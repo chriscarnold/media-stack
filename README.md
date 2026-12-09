@@ -94,7 +94,10 @@ Safety: it never deletes anything, and it never imports a file the *arr app reje
 
 ## Notes & gotchas
 
+- **Naming** (phase 11): Sonarr renames new imports to `Series Title - S00E00 - Episode Title {Quality Full}`; Radarr to `Movie Title (Release Year) {Quality Full}`. Applies to NEW imports only — pre-existing library files keep their original names. Both enabled in each app's `/config/naming` API/UI.
 - **VPN required**: indexers (EZTV geo-blocked in UK) and torrent traffic go through AdGuard VPN CLI in TUN mode. Auto-connects at boot via the **system-level** `adguardvpn.service` (see `systemd/adguardvpn.service` — installs to `/etc/systemd/system`, runs as root with `HOME=/home/chris` so it reuses the existing credential token). The desktop vpn-button remains for manual status/location changes; the system service owns the tunnel.
+- **Deluge web UI password**: changed from the default (phase 12); the *arr download clients use it — it lives in the password manager only, never in this repo.
+- Fresh torrents (magnets) can sit at 0 peers for a few minutes before DHT bootstraps through the VPN — patience or a `queue_top` + `force_reannounce` via the API speeds them up. Public indexers sometimes carry fake releases (a `.exe` disguised as an episode was caught by Sonarr's executable-file check) — prefer Knaben listings over TPB when grabbing manually.
 - `*arr` apps connect to Deluge via its **web API (8112)**, not the daemon RPC port.
 - Deluge queue limits intentionally kept at 5 active downloads/seedings — top-priority a torrent instead of raising limits.
 - Seerr replaced Jellyseerr (teams merged, 2026); any older request-app references should use docs.seerr.dev.
