@@ -12,6 +12,7 @@ services:
       # from env_file (never committed).
       - SONARR_URL=http://sonarr:8989
       - RADARR_URL=http://radarr:7878
+      - CLAMAV_SCAN_LOG=/config/clamav-scan.log
     env_file:
       - /home/chris/.config/stack-alerts.env
     volumes:

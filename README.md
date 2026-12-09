@@ -116,10 +116,12 @@ On a **clean** scan it exits silently. On a **detection** it:
 Standalone use: `scripts/clamav-scan --path DIR [--name NAME] [--torrent-id ID]`.
 Log: `~/.local/state/clamav-scan.log` (host) / stderr captured into `deluged.log`.
 
-Gotcha: clamd's default `MaxFileSize`/`MaxScanSize` (25 MB/100 MB) mean very large
-video files are only partially scanned — the dangerous payloads (fake `.exe`s,
-zips) are small, so this is a sensible trade-off. Raise the limits in
-`/etc/clamav/clamd.conf` if you want full scans of multi-GB files.
+Gotcha: files larger than 100 MB are **skipped** (logged, treated as clean).
+clamd's default `MaxStreamSize`/`MaxScanSize` (25/100 MB) aborts INSTREAM
+transfers of bigger files, and the dangerous payloads (fake `.exe`s, zips,
+scripts) are small while video containers are inert. Override the limit with
+`CLAMAV_MAX_FILE_MB` in the environment, or raise clamd's limits in
+`/etc/clamav/clamd.conf` for full scans of multi-GB files.
 
 ## Restore / rebuild on a new machine
 
