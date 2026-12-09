@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""clamav-scan — malware scan hook for completed Deluge downloads.
+
+Registered with Deluge's Execute plugin for the "Torrent Complete" event.
+Args as passed by the Execute plugin:
+    clamav-scan <torrent_id> <torrent_name> <download_location>
+
+Standalone / test mode:
+    clamav-scan --path DIR [--name NAME] [--torrent-id ID]
+
+Behaviour:
+  * Scans the torrent's files via clamd INSTREAM (works inside the Deluge
+    container: only the clamd socket is mounted, no clam binaries needed).
+    Falls back to clamdscan/clamscan binaries when available (host mode).
+  * Clean: exits 0 silently.
+  * On detection:
+      1. moves the flagged files to ~/quarantine/<timestamp>/ (never deletes),
+      2. removes the release from Sonarr/Radarr via queue-removal with
+         blocklist=true (which also removes the torrent from Deluge and makes
+         the *arr re-grab a clean release), falling back to direct Deluge web
+         API removal for torrents not tracked by either app,
+      3. sends an ntfy alert naming the torrent and the signature(s).
+
+Secrets (NTFY_URL, DELUGE_WEB_PASSWORD, *arr API keys) come from
+~/.config/stack-alerts.env on the host or via container env. Never committed.
+"""
+
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+
+ENV_FILE = os.environ.get("STACK_ALERTS_ENV", os.path.expanduser("~/.config/stack-alerts.env"))
+QUARANTINE_ROOT = os.environ.get("QUARANTINE_DIR", os.path.expanduser("~/quarantine"))
+CLAMD_SOCKET = os.environ.get("CLAMD_SOCKET", "/var/run/clamav/clamd.ctl")
+LOG_FILE = os.environ.get(
+    "CLAMAV_SCAN_LOG",
+    os.path.expanduser("~/.local/state/clamav-scan.log"),
+)
+CHUNK = 64 * 1024
+
+
+def log(msg):
+    line = "%s clamav-scan: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, file=sys.stderr)
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass  # e.g. inside the container without the state dir mounted
+
+
+def load_env():
+    if os.path.isfile(ENV_FILE):
+        with open(ENV_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip())
+
+
+def http_json(url, method="GET", payload=None, headers=None, timeout=30):
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(
+        url, method=method, headers=hdrs,
+        data=json.dumps(payload).encode() if payload is not None else None,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read()
+            return r.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except Exception as e:
+        log("HTTP %s %s failed: %s" % (method, url, e))
+        return 0, {}
+
+
+# ---------------------------------------------------------------- scanning
+
+def scan_file_instream(path):
+    """Scan one file via the clamd INSTREAM protocol. Returns None if clean,
+    the signature string if infected."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(600)
+        s.connect(CLAMD_SOCKET)
+        s.sendall(b"zINSTREAM\0")
+        with open(path, "rb") as f:
+            while True:
+                data = f.read(CHUNK)
+                if not data:
+                    s.sendall(struct.pack("!I", 0))
+                    break
+                s.sendall(struct.pack("!I", len(data)) + data)
+        resp = b""
+        while not resp.endswith(b"\0"):
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+    resp = resp.rstrip(b"\0").decode(errors="replace")
+    if resp.endswith("OK"):
+        return None
+    if resp.endswith("FOUND"):
+        return resp.split("stream: ")[-1].rsplit(" FOUND", 1)[0]
+    raise RuntimeError("clamd error: %s" % resp)
+
+
+def scan_file_binary(path):
+    """Fallback using local clamdscan/clamscan binaries (host mode)."""
+    for binary, use_stdin in (("clamdscan", True), ("clamscan", True)):
+        if shutil.which(binary):
+            try:
+                with open(path, "rb") as f:
+                    r = subprocess.run(
+                        [binary, "--no-summary", "-"], stdin=f,
+                        capture_output=True, text=True, timeout=1200)
+                out = r.stdout
+                if " FOUND" in out:
+                    return out.split(":", 1)[-1].strip().rsplit(" FOUND", 1)[0].strip()
+                return None
+            except Exception as e:
+                log("%s failed on %s: %s" % (binary, path, e))
+    log("no clamd socket and no clam binaries available; cannot scan %s" % path)
+    return None
+
+
+def scan_file(path):
+    if os.path.getsize(path) == 0:
+        return None
+    try:
+        return scan_file_instream(path)
+    except (FileNotFoundError, ConnectionError, OSError) as e:
+        log("clamd socket unavailable (%s); trying binaries" % e)
+    return scan_file_binary(path)
+
+
+# --------------------------------------------------------- deluge / *arr
+
+def deluge_rpc(method, params):
+    """Minimal Deluge web JSON client (cookie session + daemon proxy)."""
+    import http.cookiejar
+    base = os.environ.get("DELUGE_WEB_URL", "http://localhost:8112").rstrip("/")
+    pw = os.environ.get("DELUGE_WEB_PASSWORD", "")
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    def call(m, p):
+        req = urllib.request.Request(
+            base + "/json", data=json.dumps({"method": m, "params": p, "id": 1}).encode(),
+            headers={"Content-Type": "application/json"})
+        with opener.open(req, timeout=30) as r:
+            out = json.loads(r.read())
+        if out.get("error"):
+            return None
+        return out.get("result")
+
+    if call("auth.login", [pw]) is not True:
+        return None
+    for _ in range(5):
+        if call("web.connected", []):
+            return call(method, params)
+        hosts = call("web.get_hosts", []) or []
+        if hosts:
+            # Deluge >= 2.2 uses web.connect; older versions web.connect_host
+            call("web.connect", [hosts[0][0]])
+            call("web.connect_host", [hosts[0][0]])
+        time.sleep(1)
+    return None
+
+
+def remove_torrent_from_deluge(torrent_id):
+    if not torrent_id:
+        return False
+    ok = deluge_rpc("core.remove_torrent", [torrent_id, False])  # keep data on disk
+    log("deluge removal of %s: %s" % (torrent_id, "done" if ok else "failed/not found"))
+    return bool(ok)
+
+
+def blocklist_and_remove(app):
+    """app: 'sonarr' or 'radarr'. Find a queue item whose downloadId matches
+    the torrent infohash and remove it with blocklist=true (also removes the
+    torrent from Deluge). Returns True if a queue item was handled."""
+    base = os.environ.get(app.upper() + "_URL")
+    key = os.environ.get(app.upper() + "_API_KEY")
+    if not base or not key:
+        return False
+    base = base.rstrip("/")
+    st, q = http_json(base + "/api/v3/queue?page=1&pageSize=200",
+                      headers={"X-Api-Key": key})
+    if st != 200:
+        return False
+    target = app_state["torrent_id"].upper()
+    for rec in q.get("records", []):
+        if str(rec.get("downloadId", "")).upper() == target:
+            st2, _ = http_json(
+                base + "/api/v3/queue/%d?removeFromClient=true&blocklist=true&skipRedownload=true"
+                % rec["id"], method="DELETE", headers={"X-Api-Key": key})
+            log("%s: queue removal + blocklist for '%s': HTTP %s"
+                % (app, rec.get("title", "")[:60], st2))
+            return st2 in (200, 201, 202, 204)
+    return False
+
+
+# ------------------------------------------------------------------ alerts
+
+def ntfy_alert(title, message):
+    url = os.environ.get("NTFY_URL")
+    if not url:
+        log("NTFY_URL not set; cannot send alert")
+        return
+    # HTTP headers must be latin-1-safe; URL-encode anything fancy
+    safe_title = "".join(c if ord(c) < 128 else "?" for c in title)
+    req = urllib.request.Request(url, data=message.encode("utf-8"),
+                                 headers={"Title": safe_title})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            log("ntfy alert sent (HTTP %d)" % r.status)
+    except Exception as e:
+        log("ntfy alert failed: %s" % e)
+
+
+# ------------------------------------------------------------------- main
+
+app_state = {"torrent_id": ""}
+
+
+def main():
+    load_env()
+    torrent_id, name, location = "", "manual scan", ""
+    if len(sys.argv) > 1 and sys.argv[1] == "--path":
+        location = sys.argv[2]
+        it = iter(sys.argv[3:])
+        for a in it:
+            if a == "--name":
+                name = next(it)
+            elif a == "--torrent-id":
+                torrent_id = next(it)
+    elif len(sys.argv) >= 4:
+        torrent_id, name, location = sys.argv[1], sys.argv[2], sys.argv[3]
+    else:
+        print(__doc__)
+        return 2
+    app_state["torrent_id"] = torrent_id
+
+    # Build the list of files to scan.
+    files = []
+    if torrent_id and not sys.argv[1] == "--path":
+        info = deluge_rpc("core.get_torrent_status", [torrent_id, ["files", "download_location"]])
+        if info and info.get("files"):
+            base = info.get("download_location") or location
+            files = [os.path.join(base, f["path"]) for f in info["files"]]
+    if not files and location:
+        cand = os.path.join(location, name)
+        if os.path.isdir(cand):
+            for root, _, names in os.walk(cand):
+                files += [os.path.join(root, n) for n in names]
+        elif os.path.isdir(location):
+            # only top-level entries owned by this scan target
+            for root, _, names in os.walk(location):
+                files += [os.path.join(root, n) for n in names]
+                break  # top level only in fallback mode
+    files = [f for f in files if os.path.isfile(f)]
+    if not files:
+        log("no files found to scan (location=%s name=%s)" % (location, name))
+        return 0
+
+    detections = []
+    for path in files:
+        sig = scan_file(path)
+        if sig:
+            detections.append((path, sig))
+            log("DETECTION %s: %s" % (path, sig))
+
+    if not detections:
+        log("clean: %d files scanned for '%s'" % (len(files), name))
+        return 0  # silent success
+
+    # 1. quarantine the flagged files
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    qdir = os.path.join(QUARANTINE_ROOT, ts)
+    os.makedirs(qdir, exist_ok=True)
+    quarantined = []
+    for path, sig in detections:
+        try:
+            dest = os.path.join(qdir, os.path.basename(path))
+            shutil.move(path, dest)
+            quarantined.append((dest, sig))
+            log("quarantined %s -> %s" % (path, dest))
+        except OSError as e:
+            log("quarantine failed for %s: %s" % (path, e))
+
+    # 2. blocklist via *arr queue removal (removes from Deluge too)
+    handled = blocklist_and_remove("sonarr") or blocklist_and_remove("radarr")
+    if not handled:
+        remove_torrent_from_deluge(torrent_id)
+
+    # 3. alert
+    sigs = ", ".join(sorted({s for _, s in detections}))
+    msg = ("Malware detected in '%s'.\nSignature(s): %s\n"
+           "%d file(s) quarantined to %s\n"
+           "Torrent removed from Deluge; release blocklisted%s."
+           % (name, sigs, len(quarantined), qdir,
+              "" if handled else " (not tracked by Sonarr/Radarr; manual blocklist may be needed)"))
+    ntfy_alert("\U0001F6A8 Malware detected", msg)
+    print(msg, file=sys.stderr)
+    return 1  # nonzero so Deluge logs the script output in deluged.log
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8,10 +8,19 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Europe/London
+      # For scripts inside the container; *arr API keys and other secrets come
+      # from env_file (never committed).
+      - SONARR_URL=http://sonarr:8989
+      - RADARR_URL=http://radarr:7878
+    env_file:
+      - /home/chris/.config/stack-alerts.env
     volumes:
       - /home/chris/docker/deluge/config:/config
       - /home/chris/Downloads:/home/chris/Downloads
       - /home/chris/torrents-incoming:/home/chris/torrents-incoming
+      - /home/chris/src/media-stack/scripts:/scripts:ro          # clamav-scan (Execute plugin)
+      - /home/chris/quarantine:/home/chris/quarantine            # malware quarantine (clamav-scan)
+      - /var/run/clamav/clamd.ctl:/var/run/clamav/clamd.ctl     # clamd INSTREAM socket
     ports:
       - "8112:8112"   # web UI
       - "58846:58846" # daemon (Sonarr/Radarr + thin clients)

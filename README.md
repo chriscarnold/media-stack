@@ -40,6 +40,8 @@ Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale
 | `systemd/todrive.service` + `.timer` | Pre-existing pipeline: every 5 min `rclone move ~/dropbox/*` → `gdrive:media/*` (manual/other content) |
 | `deluge/autoadd.conf` | Deluge AutoAdd plugin config: watches `~/torrents-incoming` for `.torrent`/`.magnet` files |
 | `scripts/addtorrents` | Legacy helper to push `.torrent` files into the watch folder (pre-AutoAdd era; kept for reference) |
+| `scripts/triage-router` | Triage router (see below): classifies loose files in `~/Downloads/unsorted` and imports them via the *arr manual-import APIs |
+| `scripts/clamav-scan` | Malware scan hook for Deluge's Execute plugin (see below) |
 
 ## Key paths on the host
 
@@ -83,6 +85,41 @@ Watches `~/Downloads/unsorted`:
 
 Safety: it never deletes anything, and it never imports a file the *arr app rejects.
 
+## Malware scanning (ClamAV + Execute plugin)
+
+Every completed download is virus-scanned automatically, whatever route it came in
+(Sonarr/Radarr grab, or a manual drop in `~/torrents-incoming` — the scan fires on
+Deluge's "Torrent Complete" event, which covers both).
+
+Setup (already in place; documented for rebuilds):
+
+1. Host: `sudo apt install clamav clamav-daemon` — the clamd daemon listens on
+   `/var/run/clamav/clamd.ctl`. Definitions update via `clamav-freshclam`
+   (enable it: `sudo systemctl enable --now clamav-freshclam`).
+2. The deluge container mounts the clamd socket, the repo's `scripts/` (ro) and
+   `~/quarantine`; secrets (ntfy topic, Deluge password, *arr API keys) come from
+   `~/.config/stack-alerts.env` via compose `env_file` (never commit that file).
+3. `scripts/clamav-scan` speaks the clamd INSTREAM protocol directly from inside
+   the container (no clam binaries needed there) and is registered in Deluge's
+   Execute plugin for the "Torrent Complete" event (`/scripts/clamav-scan`).
+
+On a **clean** scan it exits silently. On a **detection** it:
+
+- moves the flagged files to `~/quarantine/<timestamp>/` (never deletes anything),
+- removes the release from Sonarr/Radarr via queue-removal with `blocklist=true`
+  (which also removes the torrent from Deluge and makes the *arr re-grab a clean
+  release automatically; torrents not tracked by an *arr are removed from Deluge
+  directly via the web API),
+- sends an **ntfy alert** naming the torrent and the signature — subscribe to the
+  topic in `~/.config/stack-alerts.env` (`NTFY_URL`) on your phone to receive these.
+
+Standalone use: `scripts/clamav-scan --path DIR [--name NAME] [--torrent-id ID]`.
+Log: `~/.local/state/clamav-scan.log` (host) / stderr captured into `deluged.log`.
+
+Gotcha: clamd's default `MaxFileSize`/`MaxScanSize` (25 MB/100 MB) mean very large
+video files are only partially scanned — the dangerous payloads (fake `.exe`s,
+zips) are small, so this is a sensible trade-off. Raise the limits in
+`/etc/clamav/clamd.conf` if you want full scans of multi-GB files.
 
 ## Restore / rebuild on a new machine
 
