@@ -301,7 +301,16 @@ def main():
     detections = []
     skipped = 0
     scanned = 0
+    # Video/media torrents should never contain executables; two fake
+    # ".exe disguised as episode" releases have already been seen on public
+    # indexers. Flag them like a malware detection.
+    SUSPICIOUS_EXT = (".exe", ".scr", ".bat", ".com", ".pif", ".msi", ".jar", ".vbs", ".ps1")
     for path in files:
+        if path.lower().endswith(SUSPICIOUS_EXT):
+            sig = "Suspicious executable in torrent (%s)" % os.path.splitext(path)[1]
+            detections.append((path, sig))
+            log("DETECTION %s: %s" % (path, sig))
+            continue
         sig = scan_file(path)
         if sig is UNSCANNED:
             skipped += 1
