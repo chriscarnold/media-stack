@@ -4,7 +4,12 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=notify
+# Type=simple: this rclone build does not send sd_notify, so Type=notify made
+# systemd kill the healthy process after TimeoutStartSec and crash-loop it.
+Type=simple
+# Clean up any stale FUSE mount left by an unclean exit - otherwise rclone
+# refuses to start ("directory already mounted") and the unit loops forever.
+ExecStartPre=/bin/sh -c '/bin/fusermount -uz /home/chris/mnt/gdrive-media || true'
 ExecStart=/usr/bin/rclone mount gdrive:media /home/chris/mnt/gdrive-media \
   --allow-other \
   --vfs-cache-mode writes \
@@ -13,12 +18,12 @@ ExecStart=/usr/bin/rclone mount gdrive:media /home/chris/mnt/gdrive-media \
   --dir-cache-time 1h \
   --poll-interval 30s \
   --cache-dir /home/chris/.cache/rclone-vfs
-ExecStop=/bin/fusermount -uz /home/chris/mnt/gdrive-media
 # Docker bind-mounts snapshot the mountpoint at container start: if the
 # containers started before this FUSE mount existed (boot ordering: docker
-# starts before user login), they see an empty dir. Restart the two containers
-# that bind-mount the library whenever the mount comes up.
-ExecStartPost=/usr/bin/docker restart sonarr radarr || true
+# starts before user login), they see an empty dir. Wait for the mount to be
+# live, then restart the two containers that bind-mount the library.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 30); do mountpoint -q /home/chris/mnt/gdrive-media && break; sleep 1; done; mountpoint -q /home/chris/mnt/gdrive-media && /usr/bin/docker restart sonarr radarr || true'
+ExecStop=/bin/fusermount -uz /home/chris/mnt/gdrive-media
 Restart=on-failure
 RestartSec=10
 
