@@ -109,10 +109,12 @@ def classify(path: Path) -> str:
     return "unknown"
 
 
-def deluge_owned_paths() -> set:
-    """Absolute paths of all files that belong to Deluge torrents (seeding
-    or still downloading). The router must not move those."""
-    owned = set()
+def deluge_owned_paths() -> dict:
+    """Absolute paths of all files that belong to Deluge torrents, mapped to
+    {"state": ..., "label": ...}. The router uses this to skip files of
+    active/seeding or *arr-labelled torrents, while completed UNLABELLED
+    torrents with books/music/audiobooks get routed to the dropbox."""
+    owned = {}
     env_file = HOME / ".config" / "stack-alerts.env"
     pw = ""
     if env_file.is_file():
@@ -144,17 +146,22 @@ def deluge_owned_paths() -> set:
                 call("web.connect", [hosts[0][0]])   # Deluge >= 2.2
                 call("web.connect_host", [hosts[0][0]])
             time.sleep(1)
-        torrents = call("core.get_torrents_status", [{}, ["download_location", "move_completed_path", "move_completed", "files"]]) or {}
+        torrents = call("core.get_torrents_status", [{}, ["download_location", "move_completed_path", "move_completed", "files", "state", "label"]]) or {}
         for t in torrents.values():
             roots = {t.get("download_location") or ""}
             if t.get("move_completed") and t.get("move_completed_path"):
                 roots.add(t["move_completed_path"])
+            info = {"state": t.get("state", ""), "label": t.get("label", "")}
             for root in roots:
                 for f in t.get("files") or []:
-                    owned.add(os.path.normpath(os.path.join(root, f.get("path", ""))))
+                    owned[os.path.normpath(os.path.join(root, f.get("path", "")))] = info
     except Exception as e:
         log(f"WARN deluge lookup failed (torrent-owned files not excluded): {e}")
     return owned
+
+# torrent states in which the data must not be touched (still needed)
+ACTIVE_STATES = {"Downloading", "Seeding", "Queued", "Checking", "Allocating",
+                 "Moving", "Super Seeding"}
 
 
 def sonarr_import(item: dict, son_key: str) -> str:
@@ -277,9 +284,19 @@ def main():
         if dest_dir is None:
             remaining.append(path)
             continue
-        if os.path.normpath(str(path)) in owned:
-            log(f"SKIP     {path.name[:60]} -> belongs to an active/seeding Deluge torrent (left in place)")
-            continue
+        info = owned.get(os.path.normpath(str(path)))
+        if info:
+            if info.get("label"):
+                # labelled torrents belong to an *arr app pipeline (sonarr,
+                # radarr, lidarr, chaptarr, abr...) — never touch them
+                log(f"SKIP     {path.name[:55]} -> labelled torrent '{info['label']}' (left for its app)")
+                continue
+            if info.get("state") in ACTIVE_STATES:
+                log(f"SKIP     {path.name[:55]} -> active/seeding Deluge torrent (left in place)")
+                continue
+            # completed unlabelled torrent (stopped/errored): route its
+            # books/music/audiobooks into the dropbox flow
+            log(f"TORRENT  {path.name[:55]} -> completed unlabelled torrent, routing on")
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(dest_dir / path.name))
@@ -305,8 +322,12 @@ def main():
             rad_items[folder] = manualimport_items(RADARR_URL, rad_key, folder)
 
     for path in candidates:
-        if os.path.normpath(str(path)) in owned:
-            log(f"SKIP     {path.name[:60]} -> belongs to an active/seeding Deluge torrent (left in place)")
+        info = owned.get(os.path.normpath(str(path)))
+        if info:
+            if info.get("label"):
+                log(f"SKIP     {path.name[:55]} -> labelled torrent '{info['label']}' (left for its app)")
+            else:
+                log(f"SKIP     {path.name[:55]} -> active/seeding Deluge torrent (left in place)")
             continue
         kind = classify(path)
         folder = str(path.parent)
