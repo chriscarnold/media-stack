@@ -39,6 +39,7 @@ HTTP_CHECKS = [
     ("radarr", os.environ.get("RADARR_URL", "http://localhost:7878")),
     ("seerr", os.environ.get("SEERR_URL", "http://localhost:5055")),
     ("lidarr", os.environ.get("LIDARR_URL", "http://localhost:8686")),
+    ("aurral", os.environ.get("AURRAL_URL", "http://localhost:3001")),
     ("jellyfin", os.environ.get("JELLYFIN_URL", "https://jellyfin.partlycloudy.uk")),
 ]
 

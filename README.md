@@ -30,6 +30,18 @@ Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale
 | sonarr   | lscr.io/linuxserver/sonarr | 8989 | TV automation; library root = cloud mount `tv/` |
 | radarr   | lscr.io/linuxserver/radarr | 7878 | Movie automation; library root = cloud mount `movies/` |
 | seerr    | ghcr.io/seerr-team/seerr | 5055 | Request/discovery UI for Jellyfin (successor of Jellyseerr/Overseerr) |
+| lidarr   | lscr.io/linuxserver/lidarr | 8686 | Music automation; library root = cloud mount `music/`; Deluge label `lidarr`; rename OFF (never touches the Picard-tagged library) |
+| aurral   | ghcr.io/lklynet/aurral | 3001 | Music request/discovery UI on top of Lidarr (Lidarr ONLY: no slskd/Soulseek, no Flow downloads, no local library mode) |
+
+Music flow: Aurral (or Lidarr's own UI) → Lidarr → Prowlarr (Knaben/TPB music
+categories) → Deluge (label `lidarr`, VPN/kill switch/ClamAV) → Lidarr imports
+into `gdrive:media/music` → Jellyfin. Note: Lidarr's AlbumSearch command
+crashes (NullReferenceException) for unmonitored artists — use interactive
+search + explicit grab instead (GET `/api/v1/release?albumId=N` then POST
+`/api/v1/release`), which works fine. With rename OFF, Lidarr preserves the
+release's folder layout on import, so imports can land at artist-root instead
+of `Artist/Album/`; check new imports and move them into an album folder if
+needed.
 
 ## Repo contents
 

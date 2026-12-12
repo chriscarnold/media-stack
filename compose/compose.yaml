@@ -115,6 +115,27 @@ services:
       - "5055:5055"
     restart: unless-stopped
 
+  # Aurral: music request/discovery UI on top of Lidarr (Lidarr ONLY -
+  # no slskd/Soulseek, no Flow downloads, no local library mode; all
+  # downloads go through Lidarr -> Deluge -> VPN)
+  aurral:
+    image: ghcr.io/lklynet/aurral:latest
+    container_name: aurral
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/London
+      # inside the compose network Lidarr is "lidarr", not localhost
+      # (LIDARR_API_KEY still comes from env_file, never committed)
+      - LIDARR_URL=http://lidarr:8686
+    env_file:
+      - /home/chris/.config/stack-alerts.env
+    volumes:
+      - /home/chris/docker/aurral/config:/config
+    ports:
+      - "3001:3001"
+    restart: unless-stopped
+
   health:
     image: python:3.12-alpine
     container_name: health
