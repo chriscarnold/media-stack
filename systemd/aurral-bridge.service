@@ -1,0 +1,7 @@
+[Unit]
+Description=Aurral -> Lidarr request bridge: forward monitored Aurral albums to Lidarr
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/chris/src/media-stack/scripts/aurral-bridge
