@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""health-check — watchdog loop for the media-stack (T2).
+
+Runs as the `health` compose service (network_mode: host) every 60 seconds:
+
+  * HTTP reachability: deluge, prowlarr, sonarr, radarr, seerr, Jellyfin
+  * Sonarr/Radarr /health for non-OK entries
+  * Prowlarr indexer status — catches indexers that got disabled by failures
+    (the 6-hour silent outage of 11 Dec would have been caught here)
+  * rclone mount: a known library path must exist
+  * VPN: tun0 device present (host network) + optional egress IP check
+  * ntfy alert on any failure, with a 30-minute per-check cooldown
+  * healthchecks.io dead-man ping every 5 minutes (HEALTHCHECKS_URL from env;
+    pings <url>/fail when unhealthy so healthchecks.io can tell you which)
+
+Secrets (ntfy topic, *arr API keys, expected egress IP) come from
+~/.config/stack-alerts.env via compose env_file — never committed.
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+import urllib.request
+import urllib.error
+
+CHECK_INTERVAL = int(os.environ.get("HEALTH_INTERVAL", "60"))
+PING_INTERVAL = 300
+ALERT_COOLDOWN = 1800  # seconds per check name
+STATE_FILE = os.environ.get("HEALTH_STATE_FILE", "/data/health-state.json")
+LOG_FILE = os.environ.get("HEALTH_LOG_FILE", "/data/health.log")
+MOUNT_CANARY = os.environ.get("HEALTH_MOUNT_CANARY", "/home/chris/mnt/gdrive-media/tv")
+
+HTTP_CHECKS = [
+    ("deluge", os.environ.get("DELUGE_WEB_URL", "http://localhost:8112")),
+    ("prowlarr", os.environ.get("PROWLARR_URL", "http://localhost:9696")),
+    ("sonarr", os.environ.get("SONARR_URL", "http://localhost:8989")),
+    ("radarr", os.environ.get("RADARR_URL", "http://localhost:7878")),
+    ("seerr", os.environ.get("SEERR_URL", "http://localhost:5055")),
+    ("jellyfin", os.environ.get("JELLYFIN_URL", "https://jellyfin.partlycloudy.uk")),
+]
+
+
+def log(msg):
+    line = "%s health-check: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except OSError as e:
+        log("cannot write state: %s" % e)
+
+
+def get(url, headers=None, timeout=15):
+    """GET returning (status, parsed-json-or-None)."""
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read()
+            try:
+                return r.status, json.loads(body)
+            except ValueError:
+                return r.status, None
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def ntfy(title, message):
+    url = os.environ.get("NTFY_URL")
+    if not url:
+        return
+    safe_title = "".join(c if ord(c) < 128 else "?" for c in title)
+    req = urllib.request.Request(url, data=message.encode("utf-8"),
+                                 headers={"Title": safe_title})
+    try:
+        urllib.request.urlopen(req, timeout=20)
+    except Exception as e:
+        log("ntfy send failed: %s" % e)
+
+
+# ------------------------------------------------------------------ checks
+
+def check_http():
+    problems = []
+    for name, url in HTTP_CHECKS:
+        st, _ = get(url)
+        if st == 0:
+            problems.append(("http", "%s unreachable (%s)" % (name, url)))
+    return problems
+
+
+def check_arr_health():
+    problems = []
+    for app in ("sonarr", "radarr"):
+        base = os.environ.get(app.upper() + "_URL")
+        key = os.environ.get(app.upper() + "_API_KEY")
+        if not base or not key:
+            continue
+        st, items = get(base.rstrip("/") + "/api/v3/health",
+                        headers={"X-Api-Key": key})
+        if st != 200:
+            problems.append((app, "%s /health not queryable (HTTP %s)" % (app, st)))
+            continue
+        for it in items or []:
+            problems.append((app, "%s: %s [%s]" % (app, it.get("message", "?")[:90],
+                                                   it.get("type", "?"))))
+    return problems
+
+
+def check_prowlarr_indexers():
+    """The check that would have caught the 6-hour DNS outage: flag indexers
+    currently disabled by failure (disabledTill in the future)."""
+    base = os.environ.get("PROWLARR_URL")
+    key = os.environ.get("PROWLARR_API_KEY")
+    if not base or not key:
+        return []
+    hdrs = {"X-Api-Key": key}
+    st, idx = get(base.rstrip("/") + "/api/v1/indexer", headers=hdrs)
+    if st != 200:
+        return ["prowlarr: indexer list not queryable (HTTP %s)" % st]
+    names = {i["id"]: i.get("name", str(i["id"])) for i in idx or []}
+    st, statuses = get(base.rstrip("/") + "/api/v1/indexerstatus", headers=hdrs)
+    if st != 200:
+        return [("indexers", "prowlarr: indexer status not queryable (HTTP %s)" % st)]
+    problems = []
+    now = time.time()
+    for s in statuses or []:
+        till = s.get("disabledTill")
+        if till:
+            try:
+                till_ts = time.mktime(time.strptime(till[:19], "%Y-%m-%dT%H:%M:%S"))
+            except ValueError:
+                continue
+            if till_ts > now:
+                name = names.get(s.get("indexerId"), s.get("indexerId"))
+                problems.append(("indexers", "prowlarr: indexer '%s' disabled by failures until %s"
+                                 % (name, till[:16].replace("T", " "))))
+    return problems
+
+
+def check_mount():
+    if not os.path.exists(MOUNT_CANARY):
+        return [("mount", "rclone mount: canary path missing (%s)" % MOUNT_CANARY)]
+    return []
+
+
+def check_vpn():
+    problems = []
+    tun = False
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f:
+                if line.strip().split(":", 1)[0].strip() == "tun0":
+                    tun = True
+    except OSError:
+        pass
+    if not tun:
+        problems.append(("vpn", "vpn: tun0 device not present - tunnel is DOWN"))
+    expected = os.environ.get("EXPECTED_VPN_EGRESS", "")
+    if expected:
+        # ifconfig.me returns plain text, not json
+        try:
+            with urllib.request.urlopen("https://ifconfig.me", timeout=20) as r:
+                egress = r.read().decode().strip()
+            if egress and egress != expected:
+                problems.append(("vpn", "vpn: egress IP is %s, expected %s" % (egress, expected)))
+        except Exception as e:
+            problems.append(("vpn", "vpn: egress IP check failed: %s" % e))
+    return problems
+
+
+CHECKS = [
+    ("http", check_http),
+    ("arr", check_arr_health),
+    ("indexers", check_prowlarr_indexers),
+    ("mount", check_mount),
+    ("vpn", check_vpn),
+]
+
+
+def main():
+    state = load_state()
+    last_ping = 0
+    log("health-check starting (interval %ss)" % CHECK_INTERVAL)
+    while True:
+        all_problems = []
+        for name, fn in CHECKS:
+            try:
+                all_problems += fn()
+            except Exception as e:
+                all_problems.append((name, "%s: check crashed: %s" % (name, e)))
+
+        now = time.time()
+        if all_problems:
+            log("PROBLEMS: " + " | ".join(m for _, m in all_problems))
+            by_check = {}
+            for key, msg in all_problems:
+                by_check.setdefault(key, []).append(msg)
+            for check_name, msgs in by_check.items():
+                if now - state.get("alert:" + check_name, 0) > ALERT_COOLDOWN:
+                    ntfy("media-stack alert: %s" % check_name,
+                         "\n".join(msgs))
+                    state["alert:" + check_name] = now
+        else:
+            # healthy: clear alert timestamps so a new failure alerts immediately
+            for k in list(state):
+                if k.startswith("alert:"):
+                    state.pop(k, None)
+            state["healthy"] = True
+
+        # dead-man ping every PING_INTERVAL
+        if now - last_ping >= PING_INTERVAL:
+            hc = os.environ.get("HEALTHCHECKS_URL")
+            if hc:
+                suffix = "" if not all_problems else "/fail"
+                try:
+                    urllib.request.urlopen(
+                        hc.rstrip("/") + suffix, timeout=20)
+                    last_ping = now
+                except Exception as e:
+                    log("healthchecks ping failed: %s" % e)
+                    last_ping = now  # avoid retry storm
+            else:
+                last_ping = now  # not configured; skip quietly
+
+        save_state(state)
+        time.sleep(CHECK_INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

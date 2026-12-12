@@ -42,6 +42,12 @@ Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale
 | `scripts/addtorrents` | Legacy helper to push `.torrent` files into the watch folder (pre-AutoAdd era; kept for reference) |
 | `scripts/triage-router` | Triage router (see below): classifies loose files in `~/Downloads/unsorted` and imports them via the *arr manual-import APIs |
 | `scripts/clamav-scan` | Malware scan hook for Deluge's Execute plugin (see below) |
+| `scripts/health-check` | Watchdog loop run by the `health` compose container (service checks, indexer status, mount, VPN, ntfy alerts, healthchecks.io ping) |
+| `scripts/backup-configs.sh` | Nightly encrypted config backup to `gdrive:backups/media-stack` (14-day retention) |
+| `scripts/vpn-killswitch.sh` | Firewall kill switch: blocks Deluge from WAN egress outside the VPN |
+| `systemd/backup-configs.service` + `.timer` | User units running the nightly backup at 03:30 |
+| `systemd/vpn-killswitch.service` | SYSTEM-level unit installing the kill-switch rule (sudo install) |
+| `systemd/adguardvpn.service` | SYSTEM-level VPN unit (auto-connect at boot; sudo install) |
 
 ## Key paths on the host
 
@@ -127,9 +133,40 @@ scripts) are small while video containers are inert. Override the limit with
 
 1. Install Docker (native engine) + compose plugin; add user to `docker` group.
 2. Install rclone; restore `~/.config/rclone/rclone.conf` (holds tokens — never commit).
-3. Restore `~/docker/*/config` dirs and drop this repo's `compose/compose.yaml` in place; `docker compose up -d`.
-4. Install the systemd user units: copy `systemd/*` to `~/.config/systemd/user/`, `systemctl --user daemon-reload && systemctl --user enable --now rclone-media.service todrive.timer`.
-5. Ensure `/etc/fuse.conf` contains `user_allow_other` (needed for the rclone FUSE bind-mounts into containers).
+3. Restore `~/.config/stack-alerts.env` (ntfy topic, Deluge web password, *arr API keys,
+   backup passphrase) — or recreate it; never commit this file. From the nightly backup:
+   `source ~/.config/stack-alerts.env && openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000
+   -pass env:BACKUP_PASSPHRASE -in media-stack-configs-<ts>.tar.gz.enc | tar xz -C ~`.
+4. Restore `~/docker/*/config` dirs and drop this repo's `compose/compose.yaml` in place; `docker compose up -d`.
+5. Install the systemd user units: copy `systemd/*` to `~/.config/systemd/user/`, `systemctl --user daemon-reload && systemctl --user enable --now rclone-media.service todrive.timer triage-router.timer backup-configs.timer`.
+6. Ensure `/etc/fuse.conf` contains `user_allow_other` (needed for the rclone FUSE bind-mounts into containers).
+7. VPN: install AdGuard VPN CLI to `/opt/adguardvpn_cli/` and login once as the `chris` user
+   (token lands in `~/.local/share/adguardvpn-cli`); then `sudo cp systemd/adguardvpn.service
+   /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now adguardvpn`.
+8. Kill switch: `sudo cp scripts/vpn-killswitch.sh /usr/local/sbin/ && sudo cp
+   systemd/vpn-killswitch.service /etc/systemd/system/ && sudo systemctl daemon-reload &&
+   sudo systemctl enable --now vpn-killswitch` — blocks the deluge container (172.20.0.10)
+   from egress via eno1, so torrent traffic only leaves through the VPN tunnel.
+9. ClamAV: `sudo apt install clamav clamav-daemon && sudo systemctl enable --now clamav-freshclam`.
+   Deluge's Execute plugin (already in the restored config) runs `scripts/clamav-scan` on every
+   completed download.
+
+## Monitoring, backups, kill switch
+
+- **Health service** (`scripts/health-check`, compose `health` container, host network):
+  every 60s checks HTTP on all five stack UIs + Jellyfin, queries Sonarr/Radarr `/health`,
+  Prowlarr indexer status (catches silently-failed indexers — the 11 Dec 6-hour outage),
+  the rclone mount (canary path) and the VPN (tun0 presence, optional egress IP vs
+  `EXPECTED_VPN_EGRESS` in the env file). Failures alert via ntfy with a 30-minute
+  per-check cooldown. If `HEALTHCHECKS_URL` is set in the env file, it pings healthchecks.io
+  every 5 minutes as a dead-man's-switch (`/fail` when unhealthy).
+- **Nightly backup** (`backup-configs.timer`, 03:30): tar of `~/docker/*/config` (minus logs)
+  + `rclone.conf` + `stack-alerts.env`, openssl AES-256 encrypted (passphrase:
+  `BACKUP_PASSPHRASE` in the env file), uploaded to `gdrive:backups/media-stack/`,
+  14-day retention. Restore drill verified (decrypt + list works).
+- **VPN kill switch** (`systemd/vpn-killswitch.service`, needs one-time sudo install):
+  blocks the deluge container's traffic from leaving via eno1 — if the VPN drops, Deluge
+  goes offline instead of leaking over the home connection.
 
 ## Notes & gotchas
 

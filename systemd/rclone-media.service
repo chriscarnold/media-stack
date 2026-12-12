@@ -18,10 +18,11 @@ ExecStart=/usr/bin/rclone mount gdrive:media /home/chris/mnt/gdrive-media \
   --dir-cache-time 1h \
   --poll-interval 30s \
   --cache-dir /home/chris/.cache/rclone-vfs
-# Docker bind-mounts snapshot the mountpoint at container start: if the
-# containers started before this FUSE mount existed (boot ordering: docker
-# starts before user login), they see an empty dir. Wait for the mount to be
-# live, then restart the two containers that bind-mount the library.
+# NOTE: the library is bind-mounted with :rslave in compose, which makes
+# remounts often visible without restarts — but propagation proved
+# unreliable across remount cycles (stale "Socket not connected" views), so
+# keep the deterministic fix: wait for a live mountpoint, then restart the
+# two containers that bind-mount the library.
 ExecStartPost=/bin/sh -c 'for i in $(seq 1 30); do mountpoint -q /home/chris/mnt/gdrive-media && break; sleep 1; done; mountpoint -q /home/chris/mnt/gdrive-media && /usr/bin/docker restart sonarr radarr || true'
 ExecStop=/bin/fusermount -uz /home/chris/mnt/gdrive-media
 Restart=on-failure

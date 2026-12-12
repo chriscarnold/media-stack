@@ -1,9 +1,21 @@
 name: media-stack
 
+# Fixed subnet so the deluge container has a stable IP: the VPN kill-switch
+# firewall rule (systemd/vpn-killswitch.service) blocks that IP from leaving
+# via the WAN interface (eno1), so torrent traffic can only go out via tun0.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+
 services:
   deluge:
     image: lscr.io/linuxserver/deluge:latest
     container_name: deluge
+    networks:
+      default:
+        ipv4_address: 172.20.0.10
     environment:
       - PUID=1000
       - PGID=1000
@@ -13,6 +25,9 @@ services:
       - SONARR_URL=http://sonarr:8989
       - RADARR_URL=http://radarr:7878
       - CLAMAV_SCAN_LOG=/config/clamav-scan.log
+      # explicit paths: the Execute plugin runs the script with HOME=/root in
+      # the container, so ~ would resolve to the wrong place
+      - QUARANTINE_DIR=/home/chris/quarantine
     env_file:
       - /home/chris/.config/stack-alerts.env
     volumes:
@@ -24,7 +39,7 @@ services:
       - /var/run/clamav/clamd.ctl:/var/run/clamav/clamd.ctl     # clamd INSTREAM socket
     ports:
       - "8112:8112"   # web UI
-      - "58846:58846" # daemon (Sonarr/Radarr + thin clients)
+      - "58846:58846" # daemon RPC (thin clients only; the *arr apps use the web API on 8112)
     restart: unless-stopped
 
   prowlarr:
@@ -50,7 +65,9 @@ services:
     volumes:
       - /home/chris/docker/sonarr/config:/config
       - /home/chris/Downloads:/home/chris/Downloads
-      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media
+      # :rslave propagates host mount events into the container, so an rclone
+      # remount is seen without restarting the container
+      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media:rslave
     ports:
       - "8989:8989"
     restart: unless-stopped
@@ -66,7 +83,7 @@ services:
       - /home/chris/docker/radarr/config:/config
       - /home/chris/Downloads:/home/chris/Downloads
       - /home/chris/dropbox:/home/chris/dropbox
-      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media
+      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media:rslave
     ports:
       - "7878:7878"
     restart: unless-stopped
@@ -81,4 +98,22 @@ services:
       - /home/chris/docker/seerr/config:/app/config
     ports:
       - "5055:5055"
+    restart: unless-stopped
+
+  health:
+    image: python:3.12-alpine
+    container_name: health
+    # host network: sees tun0 (VPN check) and reaches all stack UIs on localhost
+    network_mode: host
+    environment:
+      # API keys / NTFY_URL / HEALTHCHECKS_URL come from env_file (never committed)
+      - HEALTH_INTERVAL=60
+      - HEALTH_MOUNT_CANARY=/home/chris/mnt/gdrive-media/tv
+    env_file:
+      - /home/chris/.config/stack-alerts.env
+    volumes:
+      - /home/chris/src/media-stack/scripts:/scripts:ro
+      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media:rslave
+      - /home/chris/docker/health:/data
+    command: ["python3", "/scripts/health-check"]
     restart: unless-stopped

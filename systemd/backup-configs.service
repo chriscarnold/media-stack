@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly encrypted backup of media-stack configs to gdrive:backups
+After=network-online.target rclone-media.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/chris/src/media-stack/scripts/backup-configs.sh

@@ -9,8 +9,12 @@ right *arr app for import into the cloud library.
 Safety rules:
   - NEVER deletes anything. Rejected/unmatched files are moved to _review.
   - Skips files newer than 2 minutes (still being written).
-  - Skips episodes that already have a file in the library (duplicates are
-    logged and left in place, not force-imported).
+  - Skips files that belong to a Deluge torrent (seeding/incomplete data) -
+    those must not be moved while the torrent still needs them.
+  - Skips episodes/movies that already have a file in the library
+    (duplicates are logged and left in place, not force-imported).
+  - Files with import rejections from an *arr app go to _review, never
+    force-imported.
   - API keys are read from the *arr config.xml files at runtime - never stored.
 
 Runs under the system python3; uses guessit if importable, otherwise falls
@@ -100,12 +104,62 @@ def classify(path: Path) -> str:
     return "unknown"
 
 
+def deluge_owned_paths() -> set:
+    """Absolute paths of all files that belong to Deluge torrents (seeding
+    or still downloading). The router must not move those."""
+    owned = set()
+    env_file = HOME / ".config" / "stack-alerts.env"
+    pw = ""
+    if env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            if line.strip().startswith("DELUGE_WEB_PASSWORD="):
+                pw = line.split("=", 1)[1].strip()
+    if not pw:
+        return owned
+    try:
+        import http.cookiejar
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+        def call(method, params):
+            req = urllib.request.Request("http://localhost:8112/json",
+                data=json.dumps({"method": method, "params": params, "id": 1}).encode(),
+                headers={"Content-Type": "application/json"})
+            with opener.open(req, timeout=30) as r:
+                out = json.loads(r.read())
+            return out.get("result")
+
+        if call("auth.login", [pw]) is not True:
+            return owned
+        for _ in range(5):
+            if call("web.connected", []):
+                break
+            hosts = call("web.get_hosts", []) or []
+            if hosts:
+                call("web.connect", [hosts[0][0]])   # Deluge >= 2.2
+                call("web.connect_host", [hosts[0][0]])
+            time.sleep(1)
+        torrents = call("core.get_torrents_status", [{}, ["download_location", "move_completed_path", "move_completed", "files"]]) or {}
+        for t in torrents.values():
+            roots = {t.get("download_location") or ""}
+            if t.get("move_completed") and t.get("move_completed_path"):
+                roots.add(t["move_completed_path"])
+            for root in roots:
+                for f in t.get("files") or []:
+                    owned.add(os.path.normpath(os.path.join(root, f.get("path", ""))))
+    except Exception as e:
+        log(f"WARN deluge lookup failed (torrent-owned files not excluded): {e}")
+    return owned
+
+
 def sonarr_import(item: dict, son_key: str) -> str:
     """Try importing a manualimport item via Sonarr. Returns status string."""
     episodes = item.get("episodes") or []
     series = item.get("series")
     if not series or not episodes:
         return "unmatched"
+    if item.get("rejections"):
+        return "sonarr rejected: " + "; ".join(item["rejections"])[:120]
 
     # skip if any target episode already has a file (duplicate)
     for ep in episodes:
@@ -134,6 +188,12 @@ def radarr_import(item: dict, rad_key: str) -> str:
     movie = item.get("movie")
     if not movie:
         return "unmatched"
+    if item.get("rejections"):
+        return "radarr rejected: " + "; ".join(item["rejections"])[:120]
+    # skip if the movie already has a file (duplicate)
+    st, mv = http("GET", f"{RADARR_URL}/movie/{movie['id']}", rad_key)
+    if st == 200 and mv.get("hasFile"):
+        return "duplicate (movie already in library)"
     payload = {
         "name": "ManualImport",
         "files": [{
@@ -180,6 +240,8 @@ def main():
     if not candidates:
         return
 
+    owned = deluge_owned_paths()
+
     # fetch manualimport listings once per source folder
     son_items = {}
     rad_items = {}
@@ -192,6 +254,9 @@ def main():
             rad_items[folder] = manualimport_items(RADARR_URL, rad_key, folder)
 
     for path in candidates:
+        if os.path.normpath(str(path)) in owned:
+            log(f"SKIP     {path.name[:60]} -> belongs to an active/seeding Deluge torrent (left in place)")
+            continue
         kind = classify(path)
         folder = str(path.parent)
         try:

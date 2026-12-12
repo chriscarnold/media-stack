@@ -16,9 +16,20 @@ Treat this file as the source of truth.
 - `todrive.service` + `.timer` (user units): every 5 min, `rclone move ~/dropbox/*` -> `gdrive:media/*`.
 - Deluge AutoAdd plugin watches `~/torrents-incoming` for `.torrent`/`.magnet` files (universal manual entry).
 - VPN: AdGuard VPN CLI at `/opt/adguardvpn_cli/adguardvpn-cli`, full-tunnel TUN mode. Indexers and
-  torrent traffic REQUIRE it (EZTV is UK-geo-blocked; Knaben needs it for reliability). It is currently
-  started manually from a desktop vpn-button and does NOT auto-connect at boot.
+  torrent traffic REQUIRE it (EZTV is UK-geo-blocked; Knaben needs it for reliability). It
+  auto-connects at boot via the SYSTEM unit `adguardvpn.service` (see `systemd/adguardvpn.service`;
+  the desktop vpn-button remains for manual status/location changes only). A host firewall
+  kill switch (`systemd/vpn-killswitch.service` + `scripts/vpn-killswitch.sh`, once installed with
+  sudo) blocks the deluge container (fixed IP 172.20.0.10) from leaving via eno1, so torrent
+  traffic can only go out through the tunnel.
 - The *arr apps talk to Deluge via its WEB API on 8112 (not the daemon RPC on 58846).
+- A `health` container (`scripts/health-check`) monitors all services, *arr /health, Prowlarr
+  indexer status, the rclone mount and the VPN every 60s, and alerts via ntfy (topic/secrets in
+  `~/.config/stack-alerts.env`, never committed). `scripts/clamav-scan` runs on every completed
+  download via Deluge's Execute plugin.
+- Nightly encrypted config backup: `backup-configs.service/.timer` (user units, 03:30) ->
+  `scripts/backup-configs.sh` -> `gdrive:backups/media-stack/`, 14-day retention, passphrase in
+  `~/.config/stack-alerts.env` (BACKUP_PASSPHRASE).
 
 ## Config repo
 - Private GitHub repo `chriscarnold/media-stack`, local checkout at `~/src/media-stack`.

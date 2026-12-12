@@ -1,0 +1,15 @@
+[Unit]
+Description=VPN kill switch: block Deluge container egress via the WAN interface
+# DOCKER-USER only exists once the docker daemon is up; re-apply whenever
+# docker restarts (rule is idempotent).
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpn-killswitch.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
