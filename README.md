@@ -33,15 +33,24 @@ Seerr (web UI) sits on top for browsing/requesting from any device via Tailscale
 | lidarr   | lscr.io/linuxserver/lidarr | 8686 | Music automation; library root = cloud mount `music/`; Deluge label `lidarr`; rename OFF (never touches the Picard-tagged library) |
 | aurral   | ghcr.io/lklynet/aurral | 3001 | Music request/discovery UI on top of Lidarr (Lidarr ONLY: no slskd/Soulseek, no Flow downloads, no local library mode) |
 
-Music flow: Aurral (or Lidarr's own UI) → Lidarr → Prowlarr (Knaben/TPB music
-categories) → Deluge (label `lidarr`, VPN/kill switch/ClamAV) → Lidarr imports
-into `gdrive:media/music` → Jellyfin. Note: Lidarr's AlbumSearch command
-crashes (NullReferenceException) for unmonitored artists — use interactive
-search + explicit grab instead (GET `/api/v1/release?albumId=N` then POST
-`/api/v1/release`), which works fine. With rename OFF, Lidarr preserves the
-release's folder layout on import, so imports can land at artist-root instead
-of `Artist/Album/`; check new imports and move them into an album folder if
-needed.
+Music flow: **Aurral** (port 3001; request/discovery UI) → **aurral-bridge**
+(scripts/aurral-bridge, 5-min user timer) → **Lidarr** → Prowlarr (Knaben/TPB
+music categories) → Deluge (label `lidarr`, VPN/kill switch/ClamAV) → Lidarr
+imports into `gdrive:media/music` → Jellyfin.
+
+Aurral v3 has NO Lidarr download path of its own — its download sources
+(yt-dlp, slskd/Soulseek, deemix, Tidarr, qBittorrent) are all deliberately
+DISABLED, so a request in Aurral only marks an album as monitored in its
+library. The bridge forwards monitored albums to Lidarr (artists added
+unmonitored, so one request never mass-grabs a discography), retries 8 runs,
+then parks the request with an ntfy alert. State:
+`~/.local/state/aurral-bridge.json`. Auth: read-only `bridge` user in Aurral
+(credentials in stack-alerts.env). Lidarr's AlbumSearch command crashes
+(NullReferenceException) on unmonitored artists — the bridge uses interactive
+search + explicit grab (GET `/api/v1/release?albumId=N`, POST `/api/v1/release`).
+With rename OFF, Lidarr preserves the release's folder layout on import, so
+imports can land at artist-root instead of `Artist/Album/`; check new imports
+and move them into an album folder if needed.
 
 ## Repo contents
 
@@ -52,6 +61,7 @@ needed.
 | `systemd/todrive.service` + `.timer` | Pre-existing pipeline: every 5 min `rclone move ~/dropbox/*` → `gdrive:media/*` (manual/other content) |
 | `deluge/autoadd.conf` | Deluge AutoAdd plugin config: watches `~/torrents-incoming` for `.torrent`/`.magnet` files |
 | `scripts/addtorrents` | Legacy helper to push `.torrent` files into the watch folder (pre-AutoAdd era; kept for reference) |
+| `scripts/aurral-bridge` | Aurral → Lidarr request bridge: forwards album requests made in Aurral to Lidarr (see music flow above) |
 | `scripts/triage-router` | Triage router (see below): classifies loose files in `~/Downloads/unsorted` and imports them via the *arr manual-import APIs |
 | `scripts/clamav-scan` | Malware scan hook for Deluge's Execute plugin (see below) |
 | `scripts/health-check` | Watchdog loop run by the `health` compose container (service checks, indexer status, mount, VPN, ntfy alerts, healthchecks.io ping) |
