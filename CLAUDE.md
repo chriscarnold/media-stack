@@ -18,7 +18,7 @@ Treat this file as the source of truth.
 - VPN: AdGuard VPN CLI at `/opt/adguardvpn_cli/adguardvpn-cli`, full-tunnel TUN mode. Indexers and
   torrent traffic REQUIRE it (EZTV is UK-geo-blocked; Knaben needs it for reliability). It
   auto-connects at boot via the SYSTEM unit `adguardvpn.service` (see `systemd/adguardvpn.service`;
-  the desktop vpn-button remains for manual status/location changes only). A host firewall
+  the desktop VPN button is a systemctl front end for this unit — see polkit/49-adguardvpn.rules for its passwordless scope). A host firewall
   kill switch (`systemd/vpn-killswitch.service` + `scripts/vpn-killswitch.sh`, once installed with
   sudo) blocks the deluge container (fixed IP 172.20.0.10) from leaving via eno1, so torrent
   traffic can only go out through the tunnel.

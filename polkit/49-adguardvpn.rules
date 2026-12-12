@@ -1,0 +1,22 @@
+// Allow user chris to start/stop/restart ONLY the adguardvpn service from
+// the desktop VPN button (and any systemctl call for that unit) — without a
+// password prompt. Nothing wider: any other unit still requires admin auth.
+//
+// Install (from the media-stack repo root):
+//   sudo cp polkit/49-adguardvpn.rules /etc/polkit-1/rules.d/
+//   sudo chmod 644 /etc/polkit-1/rules.d/49-adguardvpn.rules
+// (polkit picks up rules.d changes automatically; if in doubt:
+//   sudo systemctl restart polkit )
+
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "chris") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (unit == "adguardvpn.service" &&
+            (verb == "start" || verb == "stop" || verb == "restart")) {
+            return polkit.Result.YES;
+        }
+    }
+    return polkit.Result.NOT_HANDLED;
+});
