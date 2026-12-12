@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Aurral -> Lidarr request bridge.
+
+Aurral (port 3001) is the music request/discovery UI. All of Aurral's own
+download sources are deliberately DISABLED (no Soulseek, no yt-dlp, no
+Flow downloads, no local library mode): a request in Aurral only marks an
+album as monitored in its library. This bridge forwards those requests to
+Lidarr, which searches via Prowlarr and downloads through Deluge
+(VPN / kill switch / ClamAV) and imports into the cloud music library.
+
+Runs every 5 minutes via aurrall-bridge.timer (systemd user unit, like
+todrive/triage-router). Env values come from ~/.config/stack-alerts.env
+(never committed): AURRAL_URL, AURRAL_USER, AURRAL_PASSWORD, LIDARR_URL,
+LIDARR_API_KEY, NTFY_URL.
+
+Safety rules:
+  - Never grabs or moves files itself; Lidarr owns everything downstream.
+  - Only forwards albums that Aurral explicitly marks as monitored.
+  - Lidarr artists are added UNMONITORED (monitor "none") so a single
+    album request never mass-grabs a discography.
+  - State file remembers forwarded albums; failed searches retry up to
+    MAX_ATTEMPTS runs, then an ntfy alert fires and the album is parked.
+"""
+
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+ENV_FILE = HOME / ".config" / "stack-alerts.env"
+STATE_FILE = HOME / ".local" / "state" / "aurral-bridge.json"
+LOG_FILE = HOME / ".local" / "state" / "aurral-bridge.log"
+MAX_ATTEMPTS = 8          # runs (~40 min) before parking a request
+LIDARR_ROOT_FOLDER = "/home/chris/mnt/gdrive-media/music"
+LIDARR_QUALITY_PROFILE = 2  # Lossless
+LIDARR_METADATA_PROFILE = 1  # Standard
+
+
+def log(msg: str):
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line)
+    with open(LOG_FILE, "a") as f:
+        f.write(line + "\n")
+
+
+def env(name: str, default: str = "") -> str:
+    for line in ENV_FILE.read_text().splitlines():
+        if line.strip().startswith(name + "="):
+            return line.split("=", 1)[1].strip()
+    return default
+
+
+def http(method: str, url: str, token: str = "", payload=None):
+    req = urllib.request.Request(
+        url, method=method,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Content-Type": "application/json",
+                 **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            body = r.read()
+            return r.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+
+def ntfy(message: str, priority: str = "default"):
+    url = env("NTFY_URL")
+    if not url:
+        return
+    req = urllib.request.Request(
+        url, data=message.encode(),
+        headers={"Title": "aurral-bridge", "Priority": priority})
+    try:
+        urllib.request.urlopen(req, timeout=15)
+    except Exception as e:
+        log(f"WARN ntfy failed: {e}")
+
+
+def load_state() -> dict:
+    try:
+        if STATE_FILE.is_file():
+            return json.loads(STATE_FILE.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def save_state(state: dict):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=1))
+
+
+def aurral_login() -> str:
+    base = env("AURRAL_URL", "http://localhost:3001")
+    st, resp = http("POST", base + "/api/auth/login", payload={
+        "username": env("AURRAL_USER"), "password": env("AURRAL_PASSWORD")})
+    if st != 200 or not resp.get("token"):
+        raise RuntimeError(f"Aurral login failed (HTTP {st}): {str(resp)[:120]}")
+    return resp["token"]
+
+
+def aurral_monitored_albums(token: str):
+    """[(artist_mbid, artist_name, album_rg_mbid, album_name, have_tracks), ...]"""
+    base = env("AURRAL_URL", "http://localhost:3001")
+    out = []
+    st, artists = http("GET", base + "/api/library/artists?limit=1000", token)
+    if st != 200 or not isinstance(artists, list):
+        raise RuntimeError(f"Aurral artist list failed (HTTP {st})")
+    for a in artists:
+        st, albums = http("GET", base + "/api/library/albums?artistId=" + str(a["id"]), token)
+        if st != 200 or not isinstance(albums, list):
+            continue
+        for al in albums:
+            stats = al.get("statistics") or {}
+            if al.get("monitored") and (stats.get("trackFileCount") or 0) == 0:
+                out.append((a.get("mbid"), a.get("artistName") or a.get("name") or "?",
+                            al.get("releaseGroupMbid"), al.get("title") or al.get("albumName"),
+                            stats.get("trackCount") or 0))
+    return out
+
+
+def lidarr(path, method="GET", payload=None):
+    base = env("LIDARR_URL", "http://localhost:8686") + "/api/v1"
+    req = urllib.request.Request(
+        base + path, method=method,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"X-Api-Key": env("LIDARR_API_KEY"), "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            body = r.read()
+            return r.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+
+
+def lidarr_artist_id(artist_mbid: str, artist_name: str):
+    st, artists = lidarr("/artist")
+    if st != 200 or not isinstance(artists, list):
+        return None, f"Lidarr artist list failed (HTTP {st})"
+    for a in artists:
+        if a.get("foreignArtistId") == artist_mbid:
+            return a["id"], None
+    # add it (unmonitored; a single album request must not mass-grab)
+    st, results = lidarr("/search?term=" + urllib.parse.quote(artist_name))
+    if st != 200 or not isinstance(results, list):
+        return None, f"Lidarr artist search failed (HTTP {st})"
+    match = None
+    for r in results:
+        cand = r.get("artist") or {}
+        if cand.get("foreignArtistId") == artist_mbid:
+            match = cand
+            break
+    if not match:
+        return None, f"Lidarr has no artist match for {artist_name}"
+    payload = dict(match)
+    payload.update({
+        "monitored": False, "monitor": "none",
+        "qualityProfileId": LIDARR_QUALITY_PROFILE,
+        "metadataProfileId": LIDARR_METADATA_PROFILE,
+        "rootFolderPath": LIDARR_ROOT_FOLDER,
+        "addOptions": {"monitored": False, "monitor": "none",
+                       "searchForMissingAlbums": False},
+    })
+    st, resp = lidarr("/artist", "POST", payload)
+    if st not in (200, 201):
+        return None, f"Lidarr artist add failed (HTTP {st}): {str(resp)[:120]}"
+    return resp["id"], None
+
+
+def forward_to_lidarr(artist_mbid, artist_name, album_rg_mbid, album_name):
+    """Returns (ok, message). ok=True once a grab is sent to Deluge."""
+    artist_id, err = lidarr_artist_id(artist_mbid, artist_name)
+    if err:
+        return False, err
+    st, albums = lidarr("/album?artistId=%d" % artist_id)
+    if st != 200 or not isinstance(albums, list):
+        return False, f"Lidarr album list failed (HTTP {st})"
+    album = next((a for a in albums if a.get("foreignAlbumId") == album_rg_mbid), None)
+    if not album:
+        return False, f"Lidarr has no album {album_name!r} in metadata (yet)"
+    if not album.get("monitored"):
+        st, _ = lidarr("/album/monitor", "PUT", {"albumIds": [album["id"]], "monitored": True})
+        if st not in (200, 201, 202):
+            return False, f"Lidarr album monitor failed (HTTP {st})"
+    # interactive search + explicit grab (AlbumSearch crashes on unmonitored
+    # artists in this Lidarr build)
+    st, releases = lidarr(f"/release?albumId={album['id']}")
+    if st != 200 or not isinstance(releases, list) or not releases:
+        return False, f"no releases found for {album_name!r}"
+    candidates = [r for r in releases if (r.get("seeders") or 0) > 0 and r.get("approved")]
+    if not candidates:
+        return False, f"releases found for {album_name!r} but none with seeders"
+    # prefer lossless, then seeders, then size
+    flac = [r for r in candidates if "flac" in (r.get("title") or "").lower()]
+    pool = flac or candidates
+    pick = sorted(pool, key=lambda r: (-(r.get("seeders") or 0), r.get("size") or 0))[0]
+    st, _ = lidarr("/release", "POST", {"guid": pick["guid"], "indexerId": pick["indexerId"]})
+    if st != 200:
+        return False, f"Lidarr grab failed (HTTP {st})"
+    return True, f"grabbed '{pick['title'][:60]}' ({pick.get('seeders')} seeders)"
+
+
+def main():
+    try:
+        token = aurral_login()
+        requests_ = aurral_monitored_albums(token)
+    except Exception as e:
+        log(f"ABORT Aurral unreachable: {e}")
+        ntfy(f"aurral-bridge: cannot reach Aurral ({e}); run skipped", "high")
+        return
+    if not requests_:
+        log("no monitored album requests in Aurral")
+        return
+    state = load_state()
+    changed = False
+    for artist_mbid, artist_name, album_rg, album_name, track_count in requests_:
+        key = album_rg or f"{artist_mbid}/{album_name}"
+        entry = state.get(key) or {}
+        if entry.get("status") in ("forwarded", "parked"):
+            continue
+        ok, msg = forward_to_lidarr(artist_mbid, artist_name, album_rg, album_name)
+        if ok:
+            state[key] = {"status": "forwarded", "at": int(time.time()),
+                          "artist": artist_name, "album": album_name}
+            log(f"FORWARD  {artist_name} - {album_name}: {msg}")
+            ntfy(f"Aurral request forwarded to Lidarr: {artist_name} - {album_name} ({msg})")
+            changed = True
+        else:
+            attempts = (entry.get("attempts") or 0) + 1
+            entry.update({"status": "retrying", "attempts": attempts,
+                          "artist": artist_name, "album": album_name,
+                          "last_error": msg[:200]})
+            log(f"RETRY    {artist_name} - {album_name} (attempt {attempts}/{MAX_ATTEMPTS}): {msg}")
+            if attempts >= MAX_ATTEMPTS:
+                entry["status"] = "parked"
+                ntfy(f"aurral-bridge: parking request '{artist_name} - {album_name}' "
+                     f"after {attempts} attempts: {msg}", "high")
+            state[key] = entry
+            changed = True
+    if changed:
+        save_state(state)
+
+
+if __name__ == "__main__":
+    main()
