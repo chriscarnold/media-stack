@@ -236,13 +236,29 @@ def main():
             hc = os.environ.get("HEALTHCHECKS_URL")
             if hc:
                 suffix = "" if not all_problems else "/fail"
+                # the URL must end in the check's UUID slug - a bare
+                # https://hc-ping.com/ pings the homepage and returns 400
+                # (this exact bug silently killed the dead-man switch on
+                # 12 Dec; alert loudly if it ever happens again)
+                if not hc.rstrip("/").split("/")[-1]:
+                    ping_problem = "HEALTHCHECKS_URL has no check UUID slug"
+                else:
+                    ping_problem = None
                 try:
-                    urllib.request.urlopen(
+                    resp = urllib.request.urlopen(
                         hc.rstrip("/") + suffix, timeout=20)
-                    last_ping = now
+                    if resp.status != 200:
+                        ping_problem = ("healthchecks ping returned HTTP %s"
+                                        % resp.status)
                 except Exception as e:
-                    log("healthchecks ping failed: %s" % e)
-                    last_ping = now  # avoid retry storm
+                    ping_problem = "healthchecks ping failed: %s" % e
+                last_ping = now  # avoid retry storm (alert still fires)
+                if ping_problem:
+                    log(ping_problem)
+                    if now - state.get("alert:healthchecks-ping", 0) > ALERT_COOLDOWN:
+                        ntfy("media-stack alert: healthchecks-ping",
+                             "%s (URL: %s...)" % (ping_problem, hc[:32]))
+                        state["alert:healthchecks-ping"] = now
             else:
                 last_ping = now  # not configured; skip quietly
 
