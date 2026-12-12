@@ -11,6 +11,14 @@ Safety rules:
   - Skips files newer than 2 minutes (still being written).
   - Skips files that belong to a Deluge torrent (seeding/incomplete data) -
     those must not be moved while the torrent still needs them.
+  - A torrent is treated as *arr-app-owned if it carries a Deluge label OR
+    its hash appears in any *arr download queue (Sonarr/Radarr; Lidarr once
+    installed) - app-owned torrents are never routed by the router.
+  - Completed unlabelled torrents are only routed after a 10-minute grace
+    period (protects against the label-read race where a just-grabbed
+    torrent's label is not yet visible).
+  - FAIL-CLOSED: if Deluge or any configured *arr API is unreachable, the
+    run is skipped entirely - never route on partial information.
   - Skips episodes/movies that already have a file in the library
     (duplicates are logged and left in place, not force-imported).
   - Files with import rejections from an *arr app go to _review, never
@@ -40,6 +48,12 @@ WATCH_DIR = Path(os.environ.get("TRIAGE_WATCH_DIR", str(HOME / "Downloads" / "un
 REVIEW_DIR = Path(os.environ.get("TRIAGE_REVIEW_DIR", str(WATCH_DIR / "_review")))
 LOG_FILE = HOME / ".local" / "state" / "triage-router.log"
 MIN_AGE_SECONDS = 120
+# completed unlabelled torrents are only routed after the router has known
+# them completed for at least this long (label-read race protection;
+# override for tests only). The router tracks first-seen-complete itself in
+# STATE_FILE because Deluge's finished_time is not a reliable epoch.
+COMPLETED_GRACE_SECONDS = int(os.environ.get("TRIAGE_COMPLETED_GRACE_SECONDS", "600"))
+STATE_FILE = HOME / ".local" / "state" / "triage-router-state.json"
 
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mpg", ".mpeg", ".mov"}
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".m4b"}
@@ -146,22 +160,57 @@ def deluge_owned_paths() -> dict:
                 call("web.connect", [hosts[0][0]])   # Deluge >= 2.2
                 call("web.connect_host", [hosts[0][0]])
             time.sleep(1)
-        torrents = call("core.get_torrents_status", [{}, ["download_location", "move_completed_path", "move_completed", "files", "state", "label"]]) or {}
-        for t in torrents.values():
+        torrents = call("core.get_torrents_status", [{}, ["download_location", "move_completed_path", "move_completed", "files", "state", "label", "is_finished"]]) or {}
+        for thash, t in torrents.items():
             roots = {t.get("download_location") or ""}
             if t.get("move_completed") and t.get("move_completed_path"):
                 roots.add(t["move_completed_path"])
-            info = {"state": t.get("state", ""), "label": t.get("label", "")}
+            info = {"state": t.get("state", ""), "label": t.get("label", ""),
+                    "is_finished": t.get("is_finished", False)}
             for root in roots:
                 for f in t.get("files") or []:
-                    owned[os.path.normpath(os.path.join(root, f.get("path", "")))] = info
+                    owned[os.path.normpath(os.path.join(root, f.get("path", "")))] = dict(info, hash=thash)
     except Exception as e:
-        log(f"WARN deluge lookup failed (torrent-owned files not excluded): {e}")
+        log(f"ABORT    deluge lookup failed, skipping run (fail closed): {e}")
+        return None
     return owned
 
 # torrent states in which the data must not be touched (still needed)
 ACTIVE_STATES = {"Downloading", "Seeding", "Queued", "Checking", "Allocating",
                  "Moving", "Super Seeding"}
+
+# *arr apps whose download queues make a torrent app-owned. Each entry is
+# (queue_url, config_xml). Apps whose config.xml does not exist yet (e.g.
+# Lidarr before Phase 2) are skipped; apps whose config exists but whose
+# API is unreachable abort the run (fail closed).
+ARR_QUEUE_APIS = [
+    ("http://localhost:8989/api/v3/queue", HOME / "docker" / "sonarr" / "config" / "config.xml"),
+    ("http://localhost:7878/api/v3/queue", HOME / "docker" / "radarr" / "config" / "config.xml"),
+    ("http://localhost:8686/api/v1/queue", HOME / "docker" / "lidarr" / "config" / "config.xml"),
+]
+
+
+def arr_queue_hashes():
+    """Download hashes currently in any *arr queue. None = some configured
+    app was unreachable, and the caller must skip the run (fail closed)."""
+    hashes = set()
+    for url, cfg in ARR_QUEUE_APIS:
+        if not cfg.is_file():
+            continue  # app not installed yet
+        try:
+            key = api_key(cfg)
+            req = urllib.request.Request(url + "?pageSize=1000",
+                headers={"X-Api-Key": key, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = json.loads(r.read())
+            for rec in data.get("records", []):
+                did = (rec.get("downloadId") or "").lower()
+                if did:
+                    hashes.add(did)
+        except Exception as e:
+            log(f"ABORT    {url} unreachable, skipping run (fail closed): {e}")
+            return None
+    return hashes
 
 
 def sonarr_import(item: dict, son_key: str) -> str:
@@ -275,6 +324,17 @@ def main():
         return
 
     owned = deluge_owned_paths()
+    if owned is None:
+        return
+    arr_hashes = arr_queue_hashes()
+    if arr_hashes is None:
+        return
+    completed_seen = {}
+    try:
+        if STATE_FILE.is_file():
+            completed_seen = json.loads(STATE_FILE.read_text())
+    except Exception:
+        completed_seen = {}
 
     # route non-video files (audio/ebooks) to ~/dropbox/* for the todrive
     # pipeline; videos go through the *arr manual-import flow below
@@ -291,12 +351,33 @@ def main():
                 # radarr, lidarr, chaptarr, abr...) — never touch them
                 log(f"SKIP     {path.name[:55]} -> labelled torrent '{info['label']}' (left for its app)")
                 continue
+            if info.get("hash", "").lower() in arr_hashes:
+                # the torrent is in an *arr download queue: the app owns it
+                # even if its label is not (yet) visible in Deluge
+                log(f"SKIP     {path.name[:55]} -> torrent in *arr download queue (left for its app)")
+                continue
             if info.get("state") in ACTIVE_STATES:
                 log(f"SKIP     {path.name[:55]} -> active/seeding Deluge torrent (left in place)")
                 continue
-            # completed unlabelled torrent (stopped/errored): route its
+            if not info.get("is_finished"):
+                log(f"SKIP     {path.name[:55]} -> torrent not finished (left in place)")
+                continue
+            thash = info.get("hash", "")
+            first_seen = completed_seen.get(thash)
+            if not first_seen:
+                # first time we see this torrent completed: start its grace
+                # clock (a just-grabbed torrent's label/queue entry may not
+                # be visible yet)
+                completed_seen[thash] = now
+                log(f"SKIP     {path.name[:55]} -> completed unlabelled torrent, first seen now, starting {COMPLETED_GRACE_SECONDS // 60}-min grace")
+                continue
+            waited_min = int((now - first_seen) / 60)
+            if now - first_seen < COMPLETED_GRACE_SECONDS:
+                log(f"SKIP     {path.name[:55]} -> completed unlabelled torrent, {waited_min} min of {COMPLETED_GRACE_SECONDS // 60}-min grace elapsed")
+                continue
+            # completed unlabelled torrent past its grace period: route its
             # books/music/audiobooks into the dropbox flow
-            log(f"TORRENT  {path.name[:55]} -> completed unlabelled torrent, routing on")
+            log(f"TORRENT  {path.name[:55]} -> completed unlabelled torrent, grace passed ({waited_min} min), routing on")
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(dest_dir / path.name))
@@ -321,11 +402,22 @@ def main():
         if kind in ("movie", "unknown") and folder not in rad_items:
             rad_items[folder] = manualimport_items(RADARR_URL, rad_key, folder)
 
+    # persist the completed-first-seen state (prune torrents gone from Deluge)
+    live_hashes = {i.get("hash", "") for i in owned.values()}
+    completed_seen = {h: t for h, t in completed_seen.items() if h in live_hashes}
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(completed_seen))
+    except Exception as e:
+        log(f"WARN could not save router state: {e}")
+
     for path in candidates:
         info = owned.get(os.path.normpath(str(path)))
         if info:
             if info.get("label"):
                 log(f"SKIP     {path.name[:55]} -> labelled torrent '{info['label']}' (left for its app)")
+            elif info.get("hash", "").lower() in arr_hashes:
+                log(f"SKIP     {path.name[:55]} -> torrent in *arr download queue (left for its app)")
             else:
                 log(f"SKIP     {path.name[:55]} -> active/seeding Deluge torrent (left in place)")
             continue
