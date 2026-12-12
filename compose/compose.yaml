@@ -88,6 +88,21 @@ services:
       - "7878:7878"
     restart: unless-stopped
 
+  lidarr:
+    image: lscr.io/linuxserver/lidarr:latest
+    container_name: lidarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/London
+    volumes:
+      - /home/chris/docker/lidarr/config:/config
+      - /home/chris/Downloads:/home/chris/Downloads
+      - /home/chris/mnt/gdrive-media:/home/chris/mnt/gdrive-media:rslave
+    ports:
+      - "8686:8686"
+    restart: unless-stopped
+
   seerr:
     image: ghcr.io/seerr-team/seerr:latest
     container_name: seerr

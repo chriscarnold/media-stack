@@ -38,6 +38,7 @@ HTTP_CHECKS = [
     ("sonarr", os.environ.get("SONARR_URL", "http://localhost:8989")),
     ("radarr", os.environ.get("RADARR_URL", "http://localhost:7878")),
     ("seerr", os.environ.get("SEERR_URL", "http://localhost:5055")),
+    ("lidarr", os.environ.get("LIDARR_URL", "http://localhost:8686")),
     ("jellyfin", os.environ.get("JELLYFIN_URL", "https://jellyfin.partlycloudy.uk")),
 ]
 
@@ -110,18 +111,20 @@ def check_http():
 
 def check_arr_health():
     problems = []
-    for app in ("sonarr", "radarr"):
-        base = os.environ.get(app.upper() + "_URL")
-        key = os.environ.get(app.upper() + "_API_KEY")
+    for app in (("sonarr", "/api/v3"), ("radarr", "/api/v3"), ("lidarr", "/api/v1")):
+        name = app[0] if isinstance(app, tuple) else app
+        prefix = app[1] if isinstance(app, tuple) else "/api/v3"
+        base = os.environ.get(name.upper() + "_URL")
+        key = os.environ.get(name.upper() + "_API_KEY")
         if not base or not key:
             continue
-        st, items = get(base.rstrip("/") + "/api/v3/health",
+        st, items = get(base.rstrip("/") + prefix + "/health",
                         headers={"X-Api-Key": key})
         if st != 200:
-            problems.append((app, "%s /health not queryable (HTTP %s)" % (app, st)))
+            problems.append((name, "%s /health not queryable (HTTP %s)" % (name, st)))
             continue
         for it in items or []:
-            problems.append((app, "%s: %s [%s]" % (app, it.get("message", "?")[:90],
+            problems.append((name, "%s: %s [%s]" % (name, it.get("message", "?")[:90],
                                                    it.get("type", "?"))))
     return problems
 

@@ -48,7 +48,7 @@ tar czf "${TARBALL}" \
     --warning=no-file-changed \
     -C "$HOME" \
     docker/deluge/config docker/prowlarr/config docker/sonarr/config \
-    docker/radarr/config docker/seerr/config docker/health \
+    docker/radarr/config docker/seerr/config docker/lidarr/config docker/health \
     .config/rclone/rclone.conf .config/stack-alerts.env \
     2>>"${LOG}" || [ -s "${TARBALL}" ] || fail "tar produced nothing"
 
