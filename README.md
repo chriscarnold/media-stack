@@ -94,6 +94,13 @@ Watches `~/Downloads/unsorted`:
   (`.m4b` and chapter-pattern files are treated as audiobooks and grouped per
   book) → todrive timer ships them to `gdrive:media/*`
 - files belonging to active/seeding Deluge torrents are always left in place
+- torrents added by an *arr app carry a Deluge **label** (`sonarr`, `radarr`;
+  the Label plugin is enabled and each *arr download client sets its label).
+  Labelled torrents are never touched by the router — their app owns the import
+- a completed **unlabelled** torrent (e.g. a book/music torrent dropped into
+  `~/torrents-incoming`) is left alone while it seeds (240 min seed-time limit
+  auto-pauses it); once paused, the router routes its audio/ebook files into
+  the dropbox flow above
 - anything unmatched → `~/Downloads/unsorted/_review` + a log line
 
 Safety: it never deletes anything, and it never imports a file the *arr app rejects.
