@@ -69,7 +69,11 @@ Three routes, depending on what you have:
 
 - **One-off torrents / magnets** — drop them in `~/torrents-incoming`. AutoAdd picks
   them up within ~5 seconds (`.torrent` files as-is; magnet URIs in a text file named
-  `something.magnet`). The download lands in Deluge like any other.
+  `something.magnet`). The download lands in Deluge like any other. This works for
+  books, music and audiobook torrents too: the triage router routes finished
+  audio (`.mp3/.flac/.m4a/.m4b`) and ebook (`.epub/.pdf/.mobi/.azw3`) files into
+  `~/dropbox/{music,audiobooks,books}` (audiobook chapters grouped per book),
+  and the todrive timer ships them to the cloud library.
 - **Loose video files already on disk** — put them in `~/Downloads/unsorted` and let the
   **triage router** handle them (see below): it classifies TV vs movie with guessit and
   hands the file to Sonarr's or Radarr's manual-import API, which matches the show,
@@ -86,7 +90,10 @@ Watches `~/Downloads/unsorted`:
 
 - video files → guessit classifies episode vs movie → Sonarr / Radarr manual-import API
   → renamed + moved into `~/mnt/gdrive-media/{tv,movies}`
-- non-video files stay put (the `todrive` pipeline handles books/music/audiobooks)
+- audio/ebook files → routed straight into `~/dropbox/{music,audiobooks,books}`
+  (`.m4b` and chapter-pattern files are treated as audiobooks and grouped per
+  book) → todrive timer ships them to `gdrive:media/*`
+- files belonging to active/seeding Deluge torrents are always left in place
 - anything unmatched → `~/Downloads/unsorted/_review` + a log line
 
 Safety: it never deletes anything, and it never imports a file the *arr app rejects.

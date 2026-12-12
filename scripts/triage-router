@@ -42,8 +42,13 @@ LOG_FILE = HOME / ".local" / "state" / "triage-router.log"
 MIN_AGE_SECONDS = 120
 
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mpg", ".mpeg", ".mov"}
+AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".m4b"}
+EBOOK_EXTS = {".epub", ".pdf", ".mobi", ".azw3"}
+DROPBOX_ROOT = Path(os.environ.get("TRIAGE_DROPBOX_DIR", str(HOME / "dropbox")))
 EPISODE_RE = re.compile(r"[sS](\d{1,2})\s?[\._\s-]?[eE](\d{1,3})", re.IGNORECASE)
 EPISODE_RE2 = re.compile(r"(\d{1,2})x(\d{2,3})\b")  # 3x05 style
+# audio that looks like an audiobook chapter/part rather than a music track
+CHAPTER_RE = re.compile(r"chapter|chapa?ter|part\s?\d+|^\d{1,3}\s*[-._ ]\s*\w+", re.IGNORECASE)
 
 SONARR_URL = "http://localhost:8989/api/v3"
 RADARR_URL = "http://localhost:7878/api/v3"
@@ -218,6 +223,27 @@ def manualimport_items(base_url: str, key: str, folder: str) -> dict:
     return {it["path"].lower(): it for it in items if isinstance(it, dict)}
 
 
+def classify_nonvideo(path: Path):
+    """Route audio/ebook files to the matching ~/dropbox/<category> folder.
+    Returns the destination directory, or None if not a non-video type.
+    Audiobook chapters are grouped per book into one subfolder."""
+    ext = path.suffix.lower()
+    if ext in EBOOK_EXTS:
+        return DROPBOX_ROOT / "books"
+    if ext not in AUDIO_EXTS:
+        return None
+    if ext == ".m4b" or CHAPTER_RE.search(path.stem):
+        # group audiobook files per book
+        if path.parent.name.lower() != "unsorted":
+            group = path.parent.name  # files already live in a per-book folder
+        else:
+            # derive the book title by stripping chapter/track suffixes
+            group = re.sub(r"\s*[-._ ]*(chapter|part|track|ch)\s*\d+.*$",
+                           "", path.stem, flags=re.IGNORECASE).strip() or path.stem
+        return DROPBOX_ROOT / "audiobooks" / group
+    return DROPBOX_ROOT / "music"
+
+
 def main():
     if not WATCH_DIR.is_dir():
         log(f"watch dir missing: {WATCH_DIR}")
@@ -231,8 +257,9 @@ def main():
         rel = path.relative_to(WATCH_DIR)
         if rel.parts[0] == "_review":
             continue
-        if path.suffix.lower() not in VIDEO_EXTS:
-            continue  # non-video: leave for the todrive pipeline
+        ext = path.suffix.lower()
+        if ext not in VIDEO_EXTS and ext not in AUDIO_EXTS and ext not in EBOOK_EXTS:
+            continue  # other types: leave for the todrive pipeline
         if now - path.stat().st_mtime < MIN_AGE_SECONDS:
             continue  # still being written
         candidates.append(path)
@@ -241,6 +268,30 @@ def main():
         return
 
     owned = deluge_owned_paths()
+
+    # route non-video files (audio/ebooks) to ~/dropbox/* for the todrive
+    # pipeline; videos go through the *arr manual-import flow below
+    remaining = []
+    for path in candidates:
+        dest_dir = classify_nonvideo(path)
+        if dest_dir is None:
+            remaining.append(path)
+            continue
+        if os.path.normpath(str(path)) in owned:
+            log(f"SKIP     {path.name[:60]} -> belongs to an active/seeding Deluge torrent (left in place)")
+            continue
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest_dir / path.name))
+            log(f"DROPBOX  {path.name[:60]} -> {dest_dir}")
+        except OSError as e:
+            log(f"REVIEW   {path.name[:60]} -> move failed ({e})")
+            REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(REVIEW_DIR / path.name))
+    candidates = remaining
+
+    if not candidates:
+        return
 
     # fetch manualimport listings once per source folder
     son_items = {}
