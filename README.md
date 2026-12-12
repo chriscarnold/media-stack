@@ -70,6 +70,7 @@ and move them into an album folder if needed.
 | `systemd/backup-configs.service` + `.timer` | User units running the nightly backup at 03:30 |
 | `systemd/vpn-killswitch.service` | SYSTEM-level unit installing the kill-switch rule (sudo install) |
 | `systemd/adguardvpn.service` | SYSTEM-level VPN unit (auto-connect at boot; sudo install) |
+| `sysctl/99-disable-ipv6.conf` | SYSTEM-level sysctl: IPv6 disabled host-wide — IPv6 bypassed the VPN (v4-only kill switch) whenever the tunnel dropped. Install: `sudo cp ~/src/media-stack/sysctl/99-disable-ipv6.conf /etc/sysctl.d/ && sudo sysctl --system` |
 
 ## Key paths on the host
 
